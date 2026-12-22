@@ -1,0 +1,826 @@
+#include "bridge.h"
+
+#include <dlfcn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+_Static_assert(sizeof(int) == sizeof(int32_t), "catboost C API expects 32-bit int");
+
+#define CB_STACK_DOCS 256
+
+typedef struct {
+    void *dl_handle;
+
+    // Lifecycle & errors
+    ModelCalcerHandle *(*ModelCalcerCreate)(void);
+    void (*ModelCalcerDelete)(ModelCalcerHandle *);
+    const char *(*GetErrorString)(void);
+    bool (*LoadFullModelFromFile)(ModelCalcerHandle *, const char *);
+    bool (*LoadFullModelFromBuffer)(ModelCalcerHandle *, const void *, size_t);
+
+    // Evaluator & prediction config
+    bool (*EnableGPUEvaluation)(ModelCalcerHandle *, int);
+    bool (*GetSupportedEvaluatorTypes)(ModelCalcerHandle *, enum ECatBoostApiFormulaEvaluatorType **, size_t *);
+    bool (*SetPredictionType)(ModelCalcerHandle *, enum EApiPredictionType);
+    bool (*SetPredictionTypeString)(ModelCalcerHandle *, const char *);
+
+    // Feature counts, indices & metadata
+    size_t (*GetFloatFeaturesCount)(ModelCalcerHandle *);
+    size_t (*GetCatFeaturesCount)(ModelCalcerHandle *);
+    size_t (*GetTextFeaturesCount)(ModelCalcerHandle *);
+    size_t (*GetEmbeddingFeaturesCount)(ModelCalcerHandle *); // optional on older builds
+    size_t (*GetTreeCount)(ModelCalcerHandle *);
+    size_t (*GetDimensionsCount)(ModelCalcerHandle *);
+    size_t (*GetPredictionDimensionsCount)(ModelCalcerHandle *); // optional on older builds
+
+    bool (*GetFloatFeatureIndices)(ModelCalcerHandle *, size_t **, size_t *);
+    bool (*GetCatFeatureIndices)(ModelCalcerHandle *, size_t **, size_t *);
+    bool (*GetTextFeatureIndices)(ModelCalcerHandle *, size_t **, size_t *);
+    bool (*GetEmbeddingFeatureIndices)(ModelCalcerHandle *, size_t **, size_t *); // optional
+
+    bool (*CheckModelMetadataHasKey)(ModelCalcerHandle *, const char *, size_t);
+    size_t (*GetModelInfoValueSize)(ModelCalcerHandle *, const char *, size_t);
+    const char *(*GetModelInfoValue)(ModelCalcerHandle *, const char *, size_t);
+    bool (*GetModelUsedFeaturesNames)(ModelCalcerHandle *, char ***, size_t *);
+
+    // Hashing & inference symbols
+    int (*GetStringCatFeatureHash)(const char *, size_t);
+    int (*GetIntegerCatFeatureHash)(long long);
+
+    bool (*CalcModelPredictionFlat)(ModelCalcerHandle *, size_t, const float **, size_t, double *, size_t);
+    bool (*CalcModelPredictionFlatStaged)(ModelCalcerHandle *, size_t, size_t, size_t, const float **, size_t, double *, size_t);
+    bool (*CalcModelPrediction)(ModelCalcerHandle *, size_t, const float **, size_t, const char ***, size_t, double *, size_t);
+    bool (*CalcModelPredictionStaged)(ModelCalcerHandle *, size_t, size_t, size_t, const float **, size_t, const char ***, size_t, double *, size_t);
+    bool (*CalcModelPredictionSingle)(ModelCalcerHandle *, const float *, size_t, const char **, size_t, double *, size_t);
+    bool (*CalcModelPredictionSingleStaged)(ModelCalcerHandle *, size_t, size_t, const float *, size_t, const char **, size_t, double *, size_t);
+    bool (*CalcModelPredictionText)(ModelCalcerHandle *, size_t, const float **, size_t, const char ***, size_t, const char ***, size_t, double *, size_t);
+    bool (*CalcModelPredictionTextStaged)(ModelCalcerHandle *, size_t, size_t, size_t, const float **, size_t, const char ***, size_t, const char ***, size_t, double *, size_t);
+    bool (*CalcModelPredictionWithHashedCatFeatures)(ModelCalcerHandle *, size_t, const float **, size_t, const int **, size_t, double *, size_t);
+
+    // Optional newer inference entry points
+    bool (*CalcModelPredictionTextAndEmbeddings)(ModelCalcerHandle *, size_t, const float **, size_t, const char ***, size_t, const char ***, size_t, const float ***, size_t *, size_t, double *, size_t);
+    bool (*CalcModelPredictionTextAndEmbeddingsStaged)(ModelCalcerHandle *, size_t, size_t, size_t, const float **, size_t, const char ***, size_t, const char ***, size_t, const float ***, size_t *, size_t, double *, size_t);
+    bool (*CalcModelPredictionWithHashedCatFeaturesAndTextFeatures)(ModelCalcerHandle *, size_t, const float **, size_t, const int **, size_t, const char ***, size_t, double *, size_t);
+    bool (*CalcModelPredictionWithHashedCatFeaturesAndTextAndEmbeddingFeatures)(ModelCalcerHandle *, size_t, const float **, size_t, const int **, size_t, const char ***, size_t, const float ***, size_t *, size_t, double *, size_t);
+} cb_api_table;
+
+static cb_api_table api;
+
+static void cb_write_err(char *err_buf, size_t err_buf_len, const char *msg) {
+    if (err_buf == NULL || err_buf_len == 0) {
+        return;
+    }
+    if (msg == NULL || msg[0] == '\0') {
+        msg = "unknown catboost error";
+    }
+    snprintf(err_buf, err_buf_len, "%s", msg);
+}
+
+static void cb_copy_last_error(char *err_buf, size_t err_buf_len) {
+    if (err_buf == NULL || err_buf_len == 0) {
+        return;
+    }
+    const char *msg = NULL;
+    if (api.GetErrorString != NULL) {
+        msg = api.GetErrorString();
+    }
+    cb_write_err(err_buf, err_buf_len, msg);
+}
+
+static bool cb_bind_required(void *handle, void **dst, const char *sym, char *err_buf, size_t err_buf_len) {
+    dlerror();
+    void *fn = dlsym(handle, sym);
+    const char *err = dlerror();
+    if (fn == NULL) {
+        if (err != NULL) {
+            snprintf(err_buf, err_buf_len, "missing symbol %s: %s", sym, err);
+        } else {
+            snprintf(err_buf, err_buf_len, "missing symbol %s", sym);
+        }
+        return false;
+    }
+    *dst = fn;
+    return true;
+}
+
+static void cb_bind_optional(void *handle, void **dst, const char *sym) {
+    dlerror();
+    *dst = dlsym(handle, sym);
+    dlerror();
+}
+
+bool cb_load_library(const char *path, char *err_buf, size_t err_buf_len) {
+    dlerror();
+    void *h = dlopen(path, RTLD_LAZY | RTLD_LOCAL);
+    if (h == NULL) {
+        const char *err = dlerror();
+        cb_write_err(err_buf, err_buf_len, err != NULL ? err : "dlopen returned NULL");
+        return false;
+    }
+
+    cb_api_table tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    tmp.dl_handle = h;
+
+#define BIND_REQ(name) \
+    do { \
+        if (!cb_bind_required(h, (void **)&tmp.name, #name, err_buf, err_buf_len)) { \
+            dlclose(h); \
+            return false; \
+        } \
+    } while (0)
+
+#define BIND_OPT(name) cb_bind_optional(h, (void **)&tmp.name, #name)
+
+    BIND_REQ(ModelCalcerCreate);
+    BIND_REQ(ModelCalcerDelete);
+    BIND_REQ(GetErrorString);
+    BIND_REQ(LoadFullModelFromFile);
+    BIND_REQ(LoadFullModelFromBuffer);
+
+    BIND_REQ(EnableGPUEvaluation);
+    BIND_REQ(GetSupportedEvaluatorTypes);
+    BIND_REQ(SetPredictionType);
+    BIND_REQ(SetPredictionTypeString);
+
+    BIND_REQ(GetFloatFeaturesCount);
+    BIND_REQ(GetCatFeaturesCount);
+    BIND_REQ(GetTextFeaturesCount);
+    BIND_OPT(GetEmbeddingFeaturesCount);
+    BIND_REQ(GetTreeCount);
+    BIND_REQ(GetDimensionsCount);
+    BIND_OPT(GetPredictionDimensionsCount);
+
+    BIND_REQ(GetFloatFeatureIndices);
+    BIND_REQ(GetCatFeatureIndices);
+    BIND_REQ(GetTextFeatureIndices);
+    BIND_OPT(GetEmbeddingFeatureIndices);
+
+    BIND_REQ(CheckModelMetadataHasKey);
+    BIND_REQ(GetModelInfoValueSize);
+    BIND_REQ(GetModelInfoValue);
+    BIND_REQ(GetModelUsedFeaturesNames);
+
+    BIND_REQ(GetStringCatFeatureHash);
+    BIND_REQ(GetIntegerCatFeatureHash);
+
+    BIND_REQ(CalcModelPredictionFlat);
+    BIND_REQ(CalcModelPredictionFlatStaged);
+    BIND_REQ(CalcModelPrediction);
+    BIND_REQ(CalcModelPredictionStaged);
+    BIND_REQ(CalcModelPredictionSingle);
+    BIND_REQ(CalcModelPredictionSingleStaged);
+    BIND_REQ(CalcModelPredictionText);
+    BIND_REQ(CalcModelPredictionTextStaged);
+    BIND_REQ(CalcModelPredictionWithHashedCatFeatures);
+
+    BIND_OPT(CalcModelPredictionTextAndEmbeddings);
+    BIND_OPT(CalcModelPredictionTextAndEmbeddingsStaged);
+    BIND_OPT(CalcModelPredictionWithHashedCatFeaturesAndTextFeatures);
+    BIND_OPT(CalcModelPredictionWithHashedCatFeaturesAndTextAndEmbeddingFeatures);
+
+#undef BIND_REQ
+#undef BIND_OPT
+
+    api = tmp;
+    return true;
+}
+
+static size_t cb_query_prediction_dims(ModelCalcerHandle *handle) {
+    if (api.GetPredictionDimensionsCount != NULL) {
+        return api.GetPredictionDimensionsCount(handle);
+    }
+    return api.GetDimensionsCount(handle);
+}
+
+static void cb_fill_model_meta(ModelCalcerHandle *handle, cb_model_meta *out_meta) {
+    if (out_meta == NULL) {
+        return;
+    }
+    out_meta->float_features_count = api.GetFloatFeaturesCount(handle);
+    out_meta->cat_features_count = api.GetCatFeaturesCount(handle);
+    out_meta->text_features_count = api.GetTextFeaturesCount(handle);
+    out_meta->embedding_features_count =
+        (api.GetEmbeddingFeaturesCount != NULL) ? api.GetEmbeddingFeaturesCount(handle) : 0;
+    out_meta->tree_count = api.GetTreeCount(handle);
+    out_meta->dimensions_count = api.GetDimensionsCount(handle);
+    out_meta->prediction_dimensions_count = cb_query_prediction_dims(handle);
+}
+
+ModelCalcerHandle *cb_model_load_buffer(
+    const void *buf,
+    size_t buf_len,
+    cb_model_meta *out_meta,
+    char *err_buf,
+    size_t err_buf_len
+) {
+    ModelCalcerHandle *h = api.ModelCalcerCreate();
+    if (h == NULL) {
+        cb_write_err(err_buf, err_buf_len, "ModelCalcerCreate returned NULL");
+        return NULL;
+    }
+    if (!api.LoadFullModelFromBuffer(h, buf, buf_len)) {
+        cb_copy_last_error(err_buf, err_buf_len);
+        api.ModelCalcerDelete(h);
+        return NULL;
+    }
+    cb_fill_model_meta(h, out_meta);
+    return h;
+}
+
+ModelCalcerHandle *cb_model_load_file(
+    const char *filename,
+    cb_model_meta *out_meta,
+    char *err_buf,
+    size_t err_buf_len
+) {
+    ModelCalcerHandle *h = api.ModelCalcerCreate();
+    if (h == NULL) {
+        cb_write_err(err_buf, err_buf_len, "ModelCalcerCreate returned NULL");
+        return NULL;
+    }
+    if (!api.LoadFullModelFromFile(h, filename)) {
+        cb_copy_last_error(err_buf, err_buf_len);
+        api.ModelCalcerDelete(h);
+        return NULL;
+    }
+    cb_fill_model_meta(h, out_meta);
+    return h;
+}
+
+void cb_model_delete(ModelCalcerHandle *handle) {
+    if (handle != NULL && api.ModelCalcerDelete != NULL) {
+        api.ModelCalcerDelete(handle);
+    }
+}
+
+bool cb_set_prediction_type(
+    ModelCalcerHandle *handle,
+    int pred_type,
+    size_t *out_pred_dims,
+    char *err_buf,
+    size_t err_buf_len
+) {
+    if (!api.SetPredictionType(handle, (enum EApiPredictionType)pred_type)) {
+        cb_copy_last_error(err_buf, err_buf_len);
+        return false;
+    }
+    if (out_pred_dims != NULL) {
+        if (api.GetPredictionDimensionsCount != NULL) {
+            *out_pred_dims = api.GetPredictionDimensionsCount(handle);
+        } else if (pred_type == (int)APT_RMSE_WITH_UNCERTAINTY) {
+            *out_pred_dims = 2;
+        } else if (pred_type == (int)APT_CLASS) {
+            *out_pred_dims = 1;
+        } else {
+            *out_pred_dims = api.GetDimensionsCount(handle);
+        }
+    }
+    return true;
+}
+
+bool cb_set_prediction_type_string(
+    ModelCalcerHandle *handle,
+    const char *pred_type_str,
+    size_t *out_pred_dims,
+    char *err_buf,
+    size_t err_buf_len
+) {
+    if (!api.SetPredictionTypeString(handle, pred_type_str)) {
+        cb_copy_last_error(err_buf, err_buf_len);
+        return false;
+    }
+    if (out_pred_dims != NULL) {
+        *out_pred_dims = cb_query_prediction_dims(handle);
+    }
+    return true;
+}
+
+bool cb_get_supported_evaluators(
+    ModelCalcerHandle *handle,
+    int **out_types,
+    size_t *out_count,
+    char *err_buf,
+    size_t err_buf_len
+) {
+    enum ECatBoostApiFormulaEvaluatorType *raw = NULL;
+    size_t count = 0;
+    if (!api.GetSupportedEvaluatorTypes(handle, &raw, &count)) {
+        cb_copy_last_error(err_buf, err_buf_len);
+        return false;
+    }
+    int *copied = NULL;
+    if (count > 0 && raw != NULL) {
+        copied = (int *)malloc(count * sizeof(int));
+        if (copied == NULL) {
+            free(raw);
+            cb_write_err(err_buf, err_buf_len, "out of memory allocating evaluator types");
+            return false;
+        }
+        for (size_t i = 0; i < count; i++) {
+            copied[i] = (int)raw[i];
+        }
+    }
+    if (raw != NULL) {
+        free(raw);
+    }
+    *out_types = copied;
+    *out_count = count;
+    return true;
+}
+
+bool cb_enable_gpu(
+    ModelCalcerHandle *handle,
+    int device_id,
+    char *err_buf,
+    size_t err_buf_len
+) {
+    if (!api.EnableGPUEvaluation(handle, device_id)) {
+        cb_copy_last_error(err_buf, err_buf_len);
+        return false;
+    }
+    return true;
+}
+
+bool cb_get_float_feature_indices(
+    ModelCalcerHandle *handle,
+    size_t **out_indices,
+    size_t *out_count,
+    char *err_buf,
+    size_t err_buf_len
+) {
+    *out_indices = NULL;
+    *out_count = 0;
+    if (!api.GetFloatFeatureIndices(handle, out_indices, out_count)) {
+        cb_copy_last_error(err_buf, err_buf_len);
+        return false;
+    }
+    return true;
+}
+
+bool cb_get_cat_feature_indices(
+    ModelCalcerHandle *handle,
+    size_t **out_indices,
+    size_t *out_count,
+    char *err_buf,
+    size_t err_buf_len
+) {
+    *out_indices = NULL;
+    *out_count = 0;
+    if (!api.GetCatFeatureIndices(handle, out_indices, out_count)) {
+        cb_copy_last_error(err_buf, err_buf_len);
+        return false;
+    }
+    return true;
+}
+
+bool cb_get_text_feature_indices(
+    ModelCalcerHandle *handle,
+    size_t **out_indices,
+    size_t *out_count,
+    char *err_buf,
+    size_t err_buf_len
+) {
+    *out_indices = NULL;
+    *out_count = 0;
+    if (!api.GetTextFeatureIndices(handle, out_indices, out_count)) {
+        cb_copy_last_error(err_buf, err_buf_len);
+        return false;
+    }
+    return true;
+}
+
+bool cb_get_embedding_feature_indices(
+    ModelCalcerHandle *handle,
+    size_t **out_indices,
+    size_t *out_count,
+    int *out_unsupported,
+    char *err_buf,
+    size_t err_buf_len
+) {
+    *out_indices = NULL;
+    *out_count = 0;
+    *out_unsupported = 0;
+    if (api.GetEmbeddingFeatureIndices == NULL) {
+        *out_unsupported = 1;
+        cb_write_err(err_buf, err_buf_len, "GetEmbeddingFeatureIndices is not supported by loaded libcatboostmodel");
+        return false;
+    }
+    if (!api.GetEmbeddingFeatureIndices(handle, out_indices, out_count)) {
+        cb_copy_last_error(err_buf, err_buf_len);
+        return false;
+    }
+    return true;
+}
+
+bool cb_get_used_feature_names(
+    ModelCalcerHandle *handle,
+    char ***out_names,
+    size_t *out_count,
+    char *err_buf,
+    size_t err_buf_len
+) {
+    *out_names = NULL;
+    *out_count = 0;
+    if (!api.GetModelUsedFeaturesNames(handle, out_names, out_count)) {
+        cb_copy_last_error(err_buf, err_buf_len);
+        return false;
+    }
+    return true;
+}
+
+void cb_free_feature_names(char **names, size_t count) {
+    if (names == NULL) {
+        return;
+    }
+    for (size_t i = 0; i < count; i++) {
+        free(names[i]);
+    }
+    free(names);
+}
+
+bool cb_has_metadata_key(
+    ModelCalcerHandle *handle,
+    const char *key_ptr,
+    size_t key_len
+) {
+    static const char empty_key = '\0';
+    const char *k = (key_ptr != NULL) ? key_ptr : &empty_key;
+    return api.CheckModelMetadataHasKey(handle, k, key_len);
+}
+
+bool cb_lookup_info_value(
+    ModelCalcerHandle *handle,
+    const char *key_ptr,
+    size_t key_len,
+    const char **out_val,
+    size_t *out_val_len
+) {
+    static const char empty_key = '\0';
+    const char *k = (key_ptr != NULL) ? key_ptr : &empty_key;
+    if (!api.CheckModelMetadataHasKey(handle, k, key_len)) {
+        *out_val = NULL;
+        *out_val_len = 0;
+        return false;
+    }
+    *out_val_len = api.GetModelInfoValueSize(handle, k, key_len);
+    *out_val = api.GetModelInfoValue(handle, k, key_len);
+    return (*out_val != NULL);
+}
+
+int32_t cb_hash_cat_string(const char *data, size_t len) {
+    static const char empty_str = '\0';
+    const char *p = (data != NULL) ? data : &empty_str;
+    return (int32_t)api.GetStringCatFeatureHash(p, len);
+}
+
+void cb_hash_cat_strings_batch(
+    const char *packed_data,
+    const size_t *lengths,
+    size_t count,
+    int32_t *out_hashes
+) {
+    static const char empty_str = '\0';
+    const char *base = (packed_data != NULL) ? packed_data : &empty_str;
+    size_t offset = 0;
+    for (size_t i = 0; i < count; i++) {
+        size_t len = lengths[i];
+        const char *ptr = (len > 0) ? (base + offset) : &empty_str;
+        out_hashes[i] = (int32_t)api.GetStringCatFeatureHash(ptr, len);
+        offset += len;
+    }
+}
+
+int32_t cb_hash_cat_int(long long val) {
+    return (int32_t)api.GetIntegerCatFeatureHash(val);
+}
+
+bool cb_predict_flat_hashed(
+    ModelCalcerHandle *handle,
+    size_t doc_count,
+    const float *flat_floats,
+    size_t float_count,
+    const int32_t *flat_cat_hashes,
+    size_t cat_count,
+    double *result,
+    size_t result_size,
+    char *err_buf,
+    size_t err_buf_len
+) {
+    const float *stack_float_rows[CB_STACK_DOCS];
+    const int *stack_cat_rows[CB_STACK_DOCS];
+
+    void *heap_mem = NULL;
+    const float **float_rows = stack_float_rows;
+    const int **cat_rows = NULL;
+
+    if (doc_count > CB_STACK_DOCS) {
+        size_t bytes = doc_count * sizeof(const float *);
+        if (cat_count > 0) {
+            bytes += doc_count * sizeof(const int *);
+        }
+        heap_mem = malloc(bytes);
+        if (heap_mem == NULL) {
+            cb_write_err(err_buf, err_buf_len, "out of memory allocating batch row pointers");
+            return false;
+        }
+        float_rows = (const float **)heap_mem;
+        if (cat_count > 0) {
+            cat_rows = (const int **)((char *)heap_mem + doc_count * sizeof(const float *));
+        }
+    } else if (cat_count > 0) {
+        cat_rows = stack_cat_rows;
+    }
+
+    if (float_count > 0 && flat_floats != NULL) {
+        for (size_t d = 0; d < doc_count; d++) {
+            float_rows[d] = flat_floats + d * float_count;
+        }
+    } else {
+        for (size_t d = 0; d < doc_count; d++) {
+            float_rows[d] = NULL;
+        }
+    }
+
+    if (cat_count > 0) {
+        const int *cats_base = (const int *)flat_cat_hashes;
+        for (size_t d = 0; d < doc_count; d++) {
+            cat_rows[d] = cats_base + d * cat_count;
+        }
+    }
+
+    bool ok = api.CalcModelPredictionWithHashedCatFeatures(
+        handle,
+        doc_count,
+        float_rows,
+        float_count,
+        cat_rows,
+        cat_count,
+        result,
+        result_size
+    );
+    if (!ok) {
+        cb_copy_last_error(err_buf, err_buf_len);
+    }
+    if (heap_mem != NULL) {
+        free(heap_mem);
+    }
+    return ok;
+}
+
+bool cb_predict_flat_staged(
+    ModelCalcerHandle *handle,
+    size_t doc_count,
+    size_t tree_start,
+    size_t tree_end,
+    const float *flat_floats,
+    size_t float_count,
+    double *result,
+    size_t result_size,
+    char *err_buf,
+    size_t err_buf_len
+) {
+    const float *stack_float_rows[CB_STACK_DOCS];
+    const float **float_rows = stack_float_rows;
+
+    if (doc_count > CB_STACK_DOCS) {
+        float_rows = (const float **)malloc(doc_count * sizeof(const float *));
+        if (float_rows == NULL) {
+            cb_write_err(err_buf, err_buf_len, "out of memory allocating staged row pointers");
+            return false;
+        }
+    }
+
+    if (float_count > 0 && flat_floats != NULL) {
+        for (size_t d = 0; d < doc_count; d++) {
+            float_rows[d] = flat_floats + d * float_count;
+        }
+    } else {
+        for (size_t d = 0; d < doc_count; d++) {
+            float_rows[d] = NULL;
+        }
+    }
+
+    bool ok = api.CalcModelPredictionStaged(
+        handle,
+        doc_count,
+        tree_start,
+        tree_end,
+        float_rows,
+        float_count,
+        NULL,
+        0,
+        result,
+        result_size
+    );
+    if (!ok) {
+        cb_copy_last_error(err_buf, err_buf_len);
+    }
+    if (float_rows != stack_float_rows) {
+        free((void *)float_rows);
+    }
+    return ok;
+}
+
+bool cb_predict_ex(
+    ModelCalcerHandle *handle,
+    size_t doc_count,
+    int use_staged,
+    size_t tree_start,
+    size_t tree_end,
+    const float *flat_floats,
+    size_t float_count,
+    const char *cat_arena,
+    const size_t *cat_offsets,
+    size_t cat_count,
+    const char *text_arena,
+    const size_t *text_offsets,
+    size_t text_count,
+    const float *flat_embeddings,
+    const size_t *embedding_dims,
+    size_t embedding_count,
+    int *out_unsupported,
+    double *result,
+    size_t result_size,
+    char *err_buf,
+    size_t err_buf_len
+) {
+    *out_unsupported = 0;
+
+    if (embedding_count > 0) {
+        if ((!use_staged && api.CalcModelPredictionTextAndEmbeddings == NULL) ||
+            (use_staged && api.CalcModelPredictionTextAndEmbeddingsStaged == NULL)) {
+            *out_unsupported = 1;
+            cb_write_err(err_buf, err_buf_len, "embedding inference symbols are not supported by loaded libcatboostmodel");
+            return false;
+        }
+    }
+
+    bool need_cat_rows = (cat_count > 0) || (text_count > 0) || (embedding_count > 0);
+    bool need_text_rows = (text_count > 0) || (embedding_count > 0);
+    bool need_emb_rows = (embedding_count > 0);
+
+    size_t total_bytes = doc_count * sizeof(const float *);
+    if (need_cat_rows) {
+        total_bytes += doc_count * sizeof(const char **);
+        total_bytes += doc_count * cat_count * sizeof(const char *);
+    }
+    if (need_text_rows) {
+        total_bytes += doc_count * sizeof(const char **);
+        total_bytes += doc_count * text_count * sizeof(const char *);
+    }
+    if (need_emb_rows) {
+        total_bytes += doc_count * sizeof(const float **);
+        total_bytes += doc_count * embedding_count * sizeof(const float *);
+    }
+
+    char stack_scratch[4096];
+    char *scratch = stack_scratch;
+    if (total_bytes > sizeof(stack_scratch)) {
+        scratch = (char *)malloc(total_bytes);
+        if (scratch == NULL) {
+            cb_write_err(err_buf, err_buf_len, "out of memory allocating batch pointer tables");
+            return false;
+        }
+    }
+
+    char *cursor = scratch;
+
+    const float **float_rows = (const float **)cursor;
+    cursor += doc_count * sizeof(const float *);
+    if (float_count > 0 && flat_floats != NULL) {
+        for (size_t d = 0; d < doc_count; d++) {
+            float_rows[d] = flat_floats + d * float_count;
+        }
+    } else {
+        for (size_t d = 0; d < doc_count; d++) {
+            float_rows[d] = NULL;
+        }
+    }
+
+    const char ***cat_rows = NULL;
+    if (need_cat_rows) {
+        cat_rows = (const char ***)cursor;
+        cursor += doc_count * sizeof(const char **);
+        if (cat_count > 0) {
+            const char **cat_ptrs = (const char **)cursor;
+            cursor += doc_count * cat_count * sizeof(const char *);
+            size_t total_cats = doc_count * cat_count;
+            for (size_t k = 0; k < total_cats; k++) {
+                cat_ptrs[k] = cat_arena + cat_offsets[k];
+            }
+            for (size_t d = 0; d < doc_count; d++) {
+                cat_rows[d] = cat_ptrs + d * cat_count;
+            }
+        } else {
+            for (size_t d = 0; d < doc_count; d++) {
+                cat_rows[d] = NULL;
+            }
+        }
+    }
+
+    const char ***text_rows = NULL;
+    if (need_text_rows) {
+        text_rows = (const char ***)cursor;
+        cursor += doc_count * sizeof(const char **);
+        if (text_count > 0) {
+            const char **text_ptrs = (const char **)cursor;
+            cursor += doc_count * text_count * sizeof(const char *);
+            size_t total_texts = doc_count * text_count;
+            for (size_t k = 0; k < total_texts; k++) {
+                text_ptrs[k] = text_arena + text_offsets[k];
+            }
+            for (size_t d = 0; d < doc_count; d++) {
+                text_rows[d] = text_ptrs + d * text_count;
+            }
+        } else {
+            for (size_t d = 0; d < doc_count; d++) {
+                text_rows[d] = NULL;
+            }
+        }
+    }
+
+    const float ***emb_rows = NULL;
+    if (need_emb_rows) {
+        emb_rows = (const float ***)cursor;
+        cursor += doc_count * sizeof(const float **);
+        const float **emb_ptrs = (const float **)cursor;
+        cursor += doc_count * embedding_count * sizeof(const float *);
+
+        const float *emb_val_cursor = flat_embeddings;
+        for (size_t d = 0; d < doc_count; d++) {
+            const float **doc_embs = emb_ptrs + d * embedding_count;
+            for (size_t e = 0; e < embedding_count; e++) {
+                doc_embs[e] = emb_val_cursor;
+                emb_val_cursor += embedding_dims[e];
+            }
+            emb_rows[d] = doc_embs;
+        }
+    }
+
+    bool ok = false;
+    if (embedding_count > 0) {
+        if (use_staged) {
+            ok = api.CalcModelPredictionTextAndEmbeddingsStaged(
+                handle, doc_count, tree_start, tree_end,
+                float_rows, float_count,
+                cat_rows, cat_count,
+                text_rows, text_count,
+                emb_rows, (size_t *)embedding_dims, embedding_count,
+                result, result_size
+            );
+        } else {
+            ok = api.CalcModelPredictionTextAndEmbeddings(
+                handle, doc_count,
+                float_rows, float_count,
+                cat_rows, cat_count,
+                text_rows, text_count,
+                emb_rows, (size_t *)embedding_dims, embedding_count,
+                result, result_size
+            );
+        }
+    } else if (text_count > 0) {
+        if (use_staged) {
+            ok = api.CalcModelPredictionTextStaged(
+                handle, doc_count, tree_start, tree_end,
+                float_rows, float_count,
+                cat_rows, cat_count,
+                text_rows, text_count,
+                result, result_size
+            );
+        } else {
+            ok = api.CalcModelPredictionText(
+                handle, doc_count,
+                float_rows, float_count,
+                cat_rows, cat_count,
+                text_rows, text_count,
+                result, result_size
+            );
+        }
+    } else {
+        if (use_staged) {
+            ok = api.CalcModelPredictionStaged(
+                handle, doc_count, tree_start, tree_end,
+                float_rows, float_count,
+                cat_rows, cat_count,
+                result, result_size
+            );
+        } else {
+            ok = api.CalcModelPrediction(
+                handle, doc_count,
+                float_rows, float_count,
+                cat_rows, cat_count,
+                result, result_size
+            );
+        }
+    }
+
+    if (!ok) {
+        cb_copy_last_error(err_buf, err_buf_len);
+    }
+    if (scratch != stack_scratch) {
+        free(scratch);
+    }
+    return ok;
+}

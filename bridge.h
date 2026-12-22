@@ -1,0 +1,178 @@
+#ifndef CATBOOST_GO_BRIDGE_H_
+#define CATBOOST_GO_BRIDGE_H_
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "c_api.h"
+
+typedef struct {
+    size_t float_features_count;
+    size_t cat_features_count;
+    size_t text_features_count;
+    size_t embedding_features_count;
+    size_t tree_count;
+    size_t dimensions_count;
+    size_t prediction_dimensions_count;
+} cb_model_meta;
+
+// Dynamic shared library initialization (dlopen + dlsym in one call).
+bool cb_load_library(const char *path, char *err_buf, size_t err_buf_len);
+
+// Model lifecycle & configuration.
+// On failure, err_buf is populated from thread-local GetErrorString() on the same OS thread
+// and any temporary ModelCalcerHandle is deleted before returning NULL.
+ModelCalcerHandle *cb_model_load_buffer(
+    const void *buf,
+    size_t buf_len,
+    cb_model_meta *out_meta,
+    char *err_buf,
+    size_t err_buf_len);
+
+ModelCalcerHandle *cb_model_load_file(
+    const char *filename,
+    cb_model_meta *out_meta,
+    char *err_buf,
+    size_t err_buf_len);
+
+void cb_model_delete(ModelCalcerHandle *handle);
+
+bool cb_set_prediction_type(
+    ModelCalcerHandle *handle,
+    int pred_type,
+    size_t *out_pred_dims,
+    char *err_buf,
+    size_t err_buf_len);
+
+bool cb_set_prediction_type_string(
+    ModelCalcerHandle *handle,
+    const char *pred_type_str,
+    size_t *out_pred_dims,
+    char *err_buf,
+    size_t err_buf_len);
+
+bool cb_get_supported_evaluators(
+    ModelCalcerHandle *handle,
+    int **out_types,
+    size_t *out_count,
+    char *err_buf,
+    size_t err_buf_len);
+
+bool cb_enable_gpu(
+    ModelCalcerHandle *handle,
+    int device_id,
+    char *err_buf,
+    size_t err_buf_len);
+
+// Metadata & feature inspection.
+bool cb_get_float_feature_indices(
+    ModelCalcerHandle *handle,
+    size_t **out_indices,
+    size_t *out_count,
+    char *err_buf,
+    size_t err_buf_len);
+
+bool cb_get_cat_feature_indices(
+    ModelCalcerHandle *handle,
+    size_t **out_indices,
+    size_t *out_count,
+    char *err_buf,
+    size_t err_buf_len);
+
+bool cb_get_text_feature_indices(
+    ModelCalcerHandle *handle,
+    size_t **out_indices,
+    size_t *out_count,
+    char *err_buf,
+    size_t err_buf_len);
+
+bool cb_get_embedding_feature_indices(
+    ModelCalcerHandle *handle,
+    size_t **out_indices,
+    size_t *out_count,
+    int *out_unsupported,
+    char *err_buf,
+    size_t err_buf_len);
+
+bool cb_get_used_feature_names(
+    ModelCalcerHandle *handle,
+    char ***out_names,
+    size_t *out_count,
+    char *err_buf,
+    size_t err_buf_len);
+
+void cb_free_feature_names(char **names, size_t count);
+
+bool cb_has_metadata_key(
+    ModelCalcerHandle *handle,
+    const char *key_ptr,
+    size_t key_len);
+
+bool cb_lookup_info_value(
+    ModelCalcerHandle *handle,
+    const char *key_ptr,
+    size_t key_len,
+    const char **out_val,
+    size_t *out_val_len);
+
+// Categorical feature hashing (zero C allocations).
+int32_t cb_hash_cat_string(const char *data, size_t len);
+
+void cb_hash_cat_strings_batch(
+    const char *packed_data,
+    const size_t *lengths,
+    size_t count,
+    int32_t *out_hashes);
+
+int32_t cb_hash_cat_int(long long val);
+
+// Single-cgocall batch inference entry points.
+bool cb_predict_flat_hashed(
+    ModelCalcerHandle *handle,
+    size_t doc_count,
+    const float *flat_floats,
+    size_t float_count,
+    const int32_t *flat_cat_hashes,
+    size_t cat_count,
+    double *result,
+    size_t result_size,
+    char *err_buf,
+    size_t err_buf_len);
+
+bool cb_predict_flat_staged(
+    ModelCalcerHandle *handle,
+    size_t doc_count,
+    size_t tree_start,
+    size_t tree_end,
+    const float *flat_floats,
+    size_t float_count,
+    double *result,
+    size_t result_size,
+    char *err_buf,
+    size_t err_buf_len);
+
+bool cb_predict_ex(
+    ModelCalcerHandle *handle,
+    size_t doc_count,
+    int use_staged,
+    size_t tree_start,
+    size_t tree_end,
+    const float *flat_floats,
+    size_t float_count,
+    const char *cat_arena,
+    const size_t *cat_offsets,
+    size_t cat_count,
+    const char *text_arena,
+    const size_t *text_offsets,
+    size_t text_count,
+    const float *flat_embeddings,
+    const size_t *embedding_dims,
+    size_t embedding_count,
+    int *out_unsupported,
+    double *result,
+    size_t result_size,
+    char *err_buf,
+    size_t err_buf_len);
+
+#endif // CATBOOST_GO_BRIDGE_H_
