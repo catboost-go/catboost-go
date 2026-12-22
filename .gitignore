@@ -1,0 +1,21 @@
+# OS & Editor
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*~
+
+# Shared libraries (local test binaries)
+*.so
+*.so.*
+*.dylib
+*.dll
+
+# Go build, test & profile artifacts
+*.test
+*.out
+*.prof
+coverage.txt
+coverage.html
+cpu.pprof
+mem.pprof
