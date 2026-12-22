@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CATBOOST_VERSION: "1.2.8"
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact: libcatboostmodel-linux-x86_64-1.2.8.so
+            lib_file: libcatboostmodel.so
+          - os: macos-latest
+            artifact: libcatboostmodel-darwin-universal2-1.2.8.dylib
+            lib_file: libcatboostmodel.dylib
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Cache libcatboostmodel
+        id: cache-catboost
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/catboost-lib
+          key: libcatboostmodel-${{ env.CATBOOST_VERSION }}-${{ matrix.os }}
+
+      - name: Download libcatboostmodel
+        if: steps.cache-catboost.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "${RUNNER_TEMP}/catboost-lib"
+          curl -fsSL --retry 3 \
+            "https://github.com/catboost/catboost/releases/download/v${CATBOOST_VERSION}/${{ matrix.artifact }}" \
+            -o "${RUNNER_TEMP}/catboost-lib/${{ matrix.lib_file }}"
+
+      - name: Check formatting and vet
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted Go files:"
+            echo "$unformatted"
+            exit 1
+          fi
+          go vet ./...
+
+      - name: Run unit & concurrency tests (cgocheck2 + race)
+        env:
+          CATBOOST_LIBRARY_PATH: ${{ runner.temp }}/catboost-lib/${{ matrix.lib_file }}
+          GOEXPERIMENT: cgocheck2
+        run: go test -race -v ./...
+
+      - name: Run parity suite against mirecl/catboost-cgo
+        env:
+          CATBOOST_LIBRARY_PATH: ${{ runner.temp }}/catboost-lib/${{ matrix.lib_file }}
+        working-directory: benchmarks
+        run: go test -v ./...

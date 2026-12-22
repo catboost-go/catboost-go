@@ -1,1 +1,185 @@
 # catboost-go
+
+[![Go Reference](https://pkg.go.dev/badge/github.com/catboost-go/catboost-go.svg)](https://pkg.go.dev/github.com/catboost-go/catboost-go)
+[![CI](https://github.com/catboost-go/catboost-go/actions/workflows/ci.yml/badge.svg)](https://github.com/catboost-go/catboost-go/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+
+Fast, concurrent-safe, zero-dependency Go bindings for the official CatBoost C API (`libcatboostmodel`).
+
+## Highlights
+
+- **Zero external dependencies** in `go.mod` (standard library + CGO only).
+- **Single CGO call per batch:** row pointer tables are assembled inside C on stack scratch buffers (for batches up to 256 documents) or a single contiguous allocation for larger batches, eliminating `(3 + 2*C)*N + 8` `runtime.cgocall` transitions and thousands of C `malloc`/`free` calls per request.
+- **Zero-allocation hot path (`PredictFlat` + `HashCatFeature`):** pre-hash string or integer categorical features without `C.CString` and evaluate directly into caller-managed `[]float64` buffers (`0 B/op`, `0 allocs/op`).
+- **Strict CGO & thread safety:**
+  - Verified under `GOEXPERIMENT=cgocheck2` and `go test -race` (no Go pointers stored in C heap).
+  - Thread-local C++ exception messages (`GetErrorString()`) are captured immediately inside the failing C call on the same OS thread `M`, without fragile substring filters or `runtime.LockOSThread()` overhead.
+  - All native arrays returned by metadata inspection (`FloatFeatureIndices`, `CatFeatureIndices`, `UsedFeatureNames`, `SupportedEvaluatorTypes`) are copied into Go memory before deterministic C deallocation.
+  - `Model.Close()` coordinates with in-flight readers via `sync.RWMutex` to prevent use-after-free crashes.
+- **Runtime `dlopen` loading:** services importing `catboost-go` compile, vet, and lint even on machines where `libcatboostmodel` is not installed.
+- **Full C API coverage:** regression, binary & multiclass classification, ranking, `RawFormulaVal`, `Probability`, `MultiProbability`, `Class`, `Exponent`, `RMSEWithUncertainty`, staged tree evaluation `[treeStart, treeEnd)`, text features, embedding features, model metadata, and GPU evaluation.
+
+---
+
+## Prerequisites: `libcatboostmodel`
+
+Download the prebuilt shared library from the official [CatBoost Releases](https://github.com/catboost/catboost/releases):
+
+```bash
+# Linux (x86_64)
+curl -fsSL https://github.com/catboost/catboost/releases/download/v1.2.8/libcatboostmodel-linux-x86_64-1.2.8.so \
+  -o /usr/local/lib/libcatboostmodel.so
+
+# Linux (aarch64)
+curl -fsSL https://github.com/catboost/catboost/releases/download/v1.2.8/libcatboostmodel-linux-aarch64-1.2.8.so \
+  -o /usr/local/lib/libcatboostmodel.so
+
+# macOS (Universal2: Apple Silicon arm64 + Intel x86_64)
+curl -fsSL https://github.com/catboost/catboost/releases/download/v1.2.8/libcatboostmodel-darwin-universal2-1.2.8.dylib \
+  -o /usr/local/lib/libcatboostmodel.dylib
+```
+
+### Library Resolution Order
+
+On first use (or via explicit `catboost.Init(path)`), the shared library is resolved in the following order:
+
+1. Explicit path passed to `catboost.Init(path)` (or `catboost.SetSharedLibraryPath(path)`).
+2. `CATBOOST_LIBRARY_PATH` environment variable.
+3. System dynamic linker search (`libcatboostmodel.so` / `libcatboostmodel.dylib`, honoring `LD_LIBRARY_PATH` / `DYLD_LIBRARY_PATH`) followed by `/usr/local/lib`, `/opt/homebrew/lib` (macOS), and `/usr/lib` (Linux).
+
+---
+
+## Installation
+
+```bash
+go get github.com/catboost-go/catboost-go
+```
+
+---
+
+## Usage
+
+### 1. High-Level API (`Predict`)
+
+Convenient 2D slice API supporting numerical, categorical, text, and embedding features — still executed in **1 CGO call** per batch with internal scratch buffer pooling:
+
+```go
+package main
+
+import (
+	"fmt"
+	"log"
+
+	catboost "github.com/catboost-go/catboost-go"
+)
+
+func main() {
+	model, err := catboost.LoadFromFile("model.cbm")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer model.Close()
+
+	if err := model.SetPredictionType(catboost.Probability); err != nil {
+		log.Fatal(err)
+	}
+
+	floats := [][]float32{
+		{0.75, 12.0, -0.5},
+		{-1.1, 4.2, 0.9},
+	}
+	cats := [][]string{
+		{"eu", "pro"},
+		{"us", "free"},
+	}
+
+	scores, err := model.Predict(floats, cats)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(scores)
+}
+```
+
+### 2. High-Throughput Zero-Allocation API (`PredictFlat` + `HashCatFeature`)
+
+For low-latency ranking and scoring services, pack row-major features into reusable contiguous slices (for example from a `sync.Pool`) and pre-hash categorical values:
+
+```go
+// Precompute or cache 32-bit CatBoost categorical hashes (zero allocations, no C.CString):
+regionHash := catboost.HashCatFeature("eu")
+tierHash := catboost.HashCatFeature("pro")
+
+const nDocs = 2
+// Contiguous row-major float features: nDocs * model.FloatFeaturesCount()
+flatFloats := []float32{
+	0.75, 12.0, -0.5,
+	-1.1, 4.2, 0.9,
+}
+// Contiguous row-major categorical hashes: nDocs * model.CatFeaturesCount() (nil if CatFeaturesCount() == 0)
+flatCatHashes := []int32{
+	regionHash, tierHash,
+	regionHash, catboost.HashCatFeature("free"),
+}
+
+// Reusable destination slice: len(dst) >= nDocs * model.PredictionDimensionsCount()
+dst := make([]float64, nDocs*model.PredictionDimensionsCount())
+
+// 1 CGO call, 0 Go heap allocations, 0 C string allocations:
+if err := model.PredictFlat(nDocs, flatFloats, flatCatHashes, dst); err != nil {
+	log.Fatal(err)
+}
+```
+
+---
+
+## Benchmarks vs `mirecl/catboost-cgo` (`v0.9.0`)
+
+Environment: **Apple M4 Pro (`darwin/arm64`), Go 1.27, CatBoost `libcatboostmodel` v1.2.8**.  
+Models: synthetic regressors with **64 float features, 100 oblivious trees (depth 6)** — without and with a string categorical feature. Both libraries are verified bit-for-bit identical (`TestBitExactParityWithMirecl`).
+
+> Note: `go test -benchmem` only tracks Go heap allocations. Under the hood on a `4,000`-document batch with 1 categorical feature, `mirecl/catboost-cgo` performs `~20,008` `runtime.cgocall` transitions and `~8,002` unmanaged C `malloc`/`calloc` + `free` pairs before tree evaluation starts. `catboost-go` performs **1 `cgocall`**.
+
+### 64 Float + 1 Categorical Feature (100 trees, depth 6)
+
+| Batch (`docs`) | `mirecl` `Predict` | `catboost-go` `Predict` (`[][]string`) | `catboost-go` `PredictFlat` (`0 allocs/op`) | Speedup (`PredictFlat`) |
+|---:|---:|---:|---:|---:|
+| `1` | `1.23 µs` (`1 alloc`) | `1.02 µs` (`2 allocs`) | **`0.90 µs` (`0 B/op`, `0 allocs`)** | **1.36x** |
+| `150` | `37.5 µs` (`1 alloc`) | `22.7 µs` (`2 allocs`) | **`19.5 µs` (`0 B/op`, `0 allocs`)** | **1.92x** |
+| `1,000` | `238.6 µs` (`1 alloc`) | `136.4 µs` (`2 allocs`) | **`116.5 µs` (`0 B/op`, `0 allocs`)** | **2.05x** |
+| `4,000` | `929.8 µs` (`1 alloc`) | `541.3 µs` (`2 allocs`) | **`448.1 µs` (`0 allocs`)** | **2.07x** |
+
+### 64 Float Features, 0 Categorical Features (100 trees, depth 6)
+
+| Batch (`docs`) | `mirecl` `Predict` | `catboost-go` `Predict` (`[][]float32`) | `catboost-go` `PredictFlat` (`0 allocs/op`) | Speedup (`PredictFlat`) |
+|---:|---:|---:|---:|---:|
+| `1` | `0.94 µs` (`1 alloc`) | `0.71 µs` (`1 alloc`) | **`0.67 µs` (`0 B/op`, `0 allocs`)** | **1.40x** |
+| `150` | `27.5 µs` (`1 alloc`) | `18.8 µs` (`1 alloc`) | **`18.7 µs` (`0 B/op`, `0 allocs`)** | **1.47x** |
+| `1,000` | `168.7 µs` (`1 alloc`) | `111.2 µs` (`1 alloc`) | **`109.4 µs` (`0 B/op`, `0 allocs`)** | **1.54x** |
+| `4,000` | `683.9 µs` (`1 alloc`) | `438.3 µs` (`1 alloc`) | **`417.5 µs` (`0 allocs`)** | **1.64x** |
+
+Reproduce locally from the isolated benchmark submodule (kept separate so the root module stays dependency-free):
+
+```bash
+cd benchmarks
+go test -v ./...
+go test -bench=. -benchmem ./...
+```
+
+---
+
+## Concurrency & Testing
+
+- All inference (`Predict*`, `PredictFlat*`) and metadata inspection methods on a loaded `*Model` are **safe for concurrent use** across goroutines.
+- Configuration methods (`SetPredictionType`, `SetPredictionTypeString`, `EnableGPU`) acquire an exclusive lock on the `Model` and are best called once right after loading.
+- Run the full test and strict CGO pointer validation suite:
+
+```bash
+GOEXPERIMENT=cgocheck2 go test -race -v ./...
+```
+
+---
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).
