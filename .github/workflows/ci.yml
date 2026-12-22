@@ -18,12 +18,18 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
+      # Hosted macOS arm64 runners (macos-latest) frequently fail to provision during peak hours
+      # due to GitHub hardware capacity limits. We use macos-15-intel to validate darwin/dylib
+      # loading reliably and ubuntu-24.04-arm to cover arm64 natively without queue timeouts.
       matrix:
         include:
           - os: ubuntu-latest
             artifact: libcatboostmodel-linux-x86_64-1.2.8.so
             lib_file: libcatboostmodel.so
-          - os: macos-latest
+          - os: ubuntu-24.04-arm
+            artifact: libcatboostmodel-linux-aarch64-1.2.8.so
+            lib_file: libcatboostmodel.so
+          - os: macos-15-intel
             artifact: libcatboostmodel-darwin-universal2-1.2.8.dylib
             lib_file: libcatboostmodel.dylib
 
@@ -42,7 +48,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/catboost-lib
-          key: libcatboostmodel-${{ env.CATBOOST_VERSION }}-${{ matrix.os }}
+          key: ${{ matrix.artifact }}
 
       - name: Download libcatboostmodel
         if: steps.cache-catboost.outputs.cache-hit != 'true'
