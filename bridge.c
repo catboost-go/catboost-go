@@ -1,13 +1,36 @@
 #include "bridge.h"
 
 #include <dlfcn.h>
+#include <limits.h>
+#include <stdalign.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 _Static_assert(sizeof(int) == sizeof(int32_t), "catboost C API expects 32-bit int");
+_Static_assert(sizeof(void *) == sizeof(void (*)(void)), "POSIX dlsym requires function pointer size == void*");
+_Static_assert(sizeof(const float *) == sizeof(void *), "pointer sizes must match");
+_Static_assert(sizeof(const int *) == sizeof(void *), "pointer sizes must match");
+_Static_assert(sizeof(const char *) == sizeof(void *), "pointer sizes must match");
+_Static_assert(sizeof(const char **) == sizeof(void *), "pointer sizes must match");
 
 #define CB_STACK_DOCS 256
+
+static bool cb_mul_size(size_t a, size_t b, size_t *out) {
+    if (a != 0 && b > SIZE_MAX / a) {
+        return false;
+    }
+    *out = a * b;
+    return true;
+}
+
+static bool cb_add_size(size_t a, size_t b, size_t *out) {
+    if (b > SIZE_MAX - a) {
+        return false;
+    }
+    *out = a + b;
+    return true;
+}
 
 typedef struct {
     void *dl_handle;
@@ -88,26 +111,29 @@ static void cb_copy_last_error(char *err_buf, size_t err_buf_len) {
     cb_write_err(err_buf, err_buf_len, msg);
 }
 
-static bool cb_bind_required(void *handle, void **dst, const char *sym, char *err_buf, size_t err_buf_len) {
+static bool cb_bind_required(void *handle, void *dst_fn_ptr, size_t fn_ptr_size, const char *sym, char *err_buf, size_t err_buf_len) {
     dlerror();
     void *fn = dlsym(handle, sym);
     const char *err = dlerror();
     if (fn == NULL) {
-        if (err != NULL) {
-            snprintf(err_buf, err_buf_len, "missing symbol %s: %s", sym, err);
-        } else {
-            snprintf(err_buf, err_buf_len, "missing symbol %s", sym);
+        if (err_buf != NULL && err_buf_len > 0) {
+            if (err != NULL) {
+                snprintf(err_buf, err_buf_len, "missing symbol %s: %s", sym, err);
+            } else {
+                snprintf(err_buf, err_buf_len, "missing symbol %s", sym);
+            }
         }
         return false;
     }
-    *dst = fn;
+    memcpy(dst_fn_ptr, &fn, fn_ptr_size);
     return true;
 }
 
-static void cb_bind_optional(void *handle, void **dst, const char *sym) {
+static void cb_bind_optional(void *handle, void *dst_fn_ptr, size_t fn_ptr_size, const char *sym) {
     dlerror();
-    *dst = dlsym(handle, sym);
+    void *fn = dlsym(handle, sym);
     dlerror();
+    memcpy(dst_fn_ptr, &fn, fn_ptr_size);
 }
 
 bool cb_load_library(const char *path, char *err_buf, size_t err_buf_len) {
@@ -125,13 +151,13 @@ bool cb_load_library(const char *path, char *err_buf, size_t err_buf_len) {
 
 #define BIND_REQ(name) \
     do { \
-        if (!cb_bind_required(h, (void **)&tmp.name, #name, err_buf, err_buf_len)) { \
+        if (!cb_bind_required(h, &tmp.name, sizeof(tmp.name), #name, err_buf, err_buf_len)) { \
             dlclose(h); \
             return false; \
         } \
     } while (0)
 
-#define BIND_OPT(name) cb_bind_optional(h, (void **)&tmp.name, #name)
+#define BIND_OPT(name) cb_bind_optional(h, &tmp.name, sizeof(tmp.name), #name)
 
     BIND_REQ(ModelCalcerCreate);
     BIND_REQ(ModelCalcerDelete);
@@ -292,7 +318,15 @@ bool cb_set_prediction_type_string(
         return false;
     }
     if (out_pred_dims != NULL) {
-        *out_pred_dims = cb_query_prediction_dims(handle);
+        if (api.GetPredictionDimensionsCount != NULL) {
+            *out_pred_dims = api.GetPredictionDimensionsCount(handle);
+        } else if (strcmp(pred_type_str, "RMSEWithUncertainty") == 0) {
+            *out_pred_dims = 2;
+        } else if (strcmp(pred_type_str, "Class") == 0) {
+            *out_pred_dims = 1;
+        } else {
+            *out_pred_dims = api.GetDimensionsCount(handle);
+        }
     }
     return true;
 }
@@ -508,6 +542,10 @@ bool cb_predict_flat_hashed(
     char *err_buf,
     size_t err_buf_len
 ) {
+    if (doc_count == 0) {
+        return true;
+    }
+
     const float *stack_float_rows[CB_STACK_DOCS];
     const int *stack_cat_rows[CB_STACK_DOCS];
 
@@ -516,9 +554,20 @@ bool cb_predict_flat_hashed(
     const int **cat_rows = NULL;
 
     if (doc_count > CB_STACK_DOCS) {
-        size_t bytes = doc_count * sizeof(const float *);
+        size_t float_bytes = 0;
+        size_t bytes = 0;
+        if (!cb_mul_size(doc_count, sizeof(const float *), &float_bytes)) {
+            cb_write_err(err_buf, err_buf_len, "batch size overflow allocating float row pointers");
+            return false;
+        }
+        bytes = float_bytes;
         if (cat_count > 0) {
-            bytes += doc_count * sizeof(const int *);
+            size_t cat_bytes = 0;
+            if (!cb_mul_size(doc_count, sizeof(const int *), &cat_bytes) ||
+                !cb_add_size(bytes, cat_bytes, &bytes)) {
+                cb_write_err(err_buf, err_buf_len, "batch size overflow allocating categorical row pointers");
+                return false;
+            }
         }
         heap_mem = malloc(bytes);
         if (heap_mem == NULL) {
@@ -527,7 +576,7 @@ bool cb_predict_flat_hashed(
         }
         float_rows = (const float **)heap_mem;
         if (cat_count > 0) {
-            cat_rows = (const int **)((char *)heap_mem + doc_count * sizeof(const float *));
+            cat_rows = (const int **)((char *)heap_mem + float_bytes);
         }
     } else if (cat_count > 0) {
         cat_rows = stack_cat_rows;
@@ -581,11 +630,20 @@ bool cb_predict_flat_staged(
     char *err_buf,
     size_t err_buf_len
 ) {
+    if (doc_count == 0) {
+        return true;
+    }
+
     const float *stack_float_rows[CB_STACK_DOCS];
     const float **float_rows = stack_float_rows;
 
     if (doc_count > CB_STACK_DOCS) {
-        float_rows = (const float **)malloc(doc_count * sizeof(const float *));
+        size_t bytes = 0;
+        if (!cb_mul_size(doc_count, sizeof(const float *), &bytes)) {
+            cb_write_err(err_buf, err_buf_len, "batch size overflow allocating staged row pointers");
+            return false;
+        }
+        float_rows = (const float **)malloc(bytes);
         if (float_rows == NULL) {
             cb_write_err(err_buf, err_buf_len, "out of memory allocating staged row pointers");
             return false;
@@ -647,6 +705,9 @@ bool cb_predict_ex(
     size_t err_buf_len
 ) {
     *out_unsupported = 0;
+    if (doc_count == 0) {
+        return true;
+    }
 
     if (embedding_count > 0) {
         if ((!use_staged && api.CalcModelPredictionTextAndEmbeddings == NULL) ||
@@ -661,21 +722,45 @@ bool cb_predict_ex(
     bool need_text_rows = (text_count > 0) || (embedding_count > 0);
     bool need_emb_rows = (embedding_count > 0);
 
-    size_t total_bytes = doc_count * sizeof(const float *);
+    size_t total_bytes = 0;
+    size_t part = 0;
+    size_t cells = 0;
+    if (!cb_mul_size(doc_count, sizeof(const float *), &total_bytes)) {
+        cb_write_err(err_buf, err_buf_len, "batch size overflow");
+        return false;
+    }
     if (need_cat_rows) {
-        total_bytes += doc_count * sizeof(const char **);
-        total_bytes += doc_count * cat_count * sizeof(const char *);
+        if (!cb_mul_size(doc_count, sizeof(const char **), &part) ||
+            !cb_add_size(total_bytes, part, &total_bytes) ||
+            !cb_mul_size(doc_count, cat_count, &cells) ||
+            !cb_mul_size(cells, sizeof(const char *), &part) ||
+            !cb_add_size(total_bytes, part, &total_bytes)) {
+            cb_write_err(err_buf, err_buf_len, "batch size overflow in categorical table");
+            return false;
+        }
     }
     if (need_text_rows) {
-        total_bytes += doc_count * sizeof(const char **);
-        total_bytes += doc_count * text_count * sizeof(const char *);
+        if (!cb_mul_size(doc_count, sizeof(const char **), &part) ||
+            !cb_add_size(total_bytes, part, &total_bytes) ||
+            !cb_mul_size(doc_count, text_count, &cells) ||
+            !cb_mul_size(cells, sizeof(const char *), &part) ||
+            !cb_add_size(total_bytes, part, &total_bytes)) {
+            cb_write_err(err_buf, err_buf_len, "batch size overflow in text table");
+            return false;
+        }
     }
     if (need_emb_rows) {
-        total_bytes += doc_count * sizeof(const float **);
-        total_bytes += doc_count * embedding_count * sizeof(const float *);
+        if (!cb_mul_size(doc_count, sizeof(const float **), &part) ||
+            !cb_add_size(total_bytes, part, &total_bytes) ||
+            !cb_mul_size(doc_count, embedding_count, &cells) ||
+            !cb_mul_size(cells, sizeof(const float *), &part) ||
+            !cb_add_size(total_bytes, part, &total_bytes)) {
+            cb_write_err(err_buf, err_buf_len, "batch size overflow in embedding table");
+            return false;
+        }
     }
 
-    char stack_scratch[4096];
+    _Alignas(max_align_t) char stack_scratch[4096];
     char *scratch = stack_scratch;
     if (total_bytes > sizeof(stack_scratch)) {
         scratch = (char *)malloc(total_bytes);

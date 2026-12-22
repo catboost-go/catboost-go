@@ -8,6 +8,8 @@ import "C"
 import (
 	"errors"
 	"fmt"
+	"math"
+	"math/bits"
 	"sync"
 )
 
@@ -81,4 +83,18 @@ func wrapCErr(sentinel error, msg string) error {
 		return sentinel
 	}
 	return fmt.Errorf("%w: %s", sentinel, msg)
+}
+
+func mulIntChecked(a, b int) (int, bool) {
+	if a < 0 || b < 0 {
+		return 0, false
+	}
+	if a == 0 || b == 0 {
+		return 0, true
+	}
+	hi, lo := bits.Mul(uint(a), uint(b))
+	if hi != 0 || lo > uint(math.MaxInt) {
+		return 0, false
+	}
+	return int(lo), true
 }

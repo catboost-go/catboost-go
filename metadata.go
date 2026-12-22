@@ -9,6 +9,7 @@ package catboost
 import "C"
 
 import (
+	"math"
 	"runtime"
 	"unsafe"
 )
@@ -259,7 +260,7 @@ func (m *Model) LookupInfoValue(key string) (string, bool) {
 	var valLen C.size_t
 	ok := bool(C.cb_lookup_info_value(m.handle, keyPtr, C.size_t(len(key)), &valPtr, &valLen))
 	runtime.KeepAlive(key)
-	if !ok || valPtr == nil {
+	if !ok || valPtr == nil || uint64(valLen) > math.MaxInt32 {
 		return "", false
 	}
 	return C.GoStringN(valPtr, C.int(valLen)), true

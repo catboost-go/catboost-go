@@ -41,13 +41,17 @@ func (m *Model) PredictFlat(nDocs int, flatFloats []float32, flatCatHashes []int
 		return nil
 	}
 
-	expectedFloats := nDocs * m.floatCount
-	if len(flatFloats) != expectedFloats {
-		return fmt.Errorf("%w: got %d float values, want %d (%d docs * %d features)",
-			ErrInvalidBatch, len(flatFloats), expectedFloats, nDocs, m.floatCount)
+	expectedFloats, ok := mulIntChecked(nDocs, m.floatCount)
+	if !ok || len(flatFloats) != expectedFloats {
+		return fmt.Errorf("%w: got %d float values, want %d docs * %d features",
+			ErrInvalidBatch, len(flatFloats), nDocs, m.floatCount)
 	}
 
-	expectedCats := nDocs * m.catCount
+	expectedCats, ok := mulIntChecked(nDocs, m.catCount)
+	if !ok {
+		return fmt.Errorf("%w: categorical batch dimension overflow (%d docs * %d features)",
+			ErrInvalidBatch, nDocs, m.catCount)
+	}
 	if m.catCount == 0 {
 		if len(flatCatHashes) != 0 {
 			return fmt.Errorf("%w: model expects 0 categorical features, got %d hashed values",
@@ -58,7 +62,11 @@ func (m *Model) PredictFlat(nDocs int, flatFloats []float32, flatCatHashes []int
 			ErrInvalidBatch, len(flatCatHashes), expectedCats, nDocs, m.catCount)
 	}
 
-	resultSize := nDocs * m.predictionDims
+	resultSize, ok := mulIntChecked(nDocs, m.predictionDims)
+	if !ok {
+		return fmt.Errorf("%w: output dimension overflow (%d docs * %d dims)",
+			ErrInvalidBatch, nDocs, m.predictionDims)
+	}
 	if len(dst) < resultSize {
 		return fmt.Errorf("%w: got len(dst)=%d, need at least %d (%d docs * %d dims)",
 			ErrOutputBufferTooSmall, len(dst), resultSize, nDocs, m.predictionDims)
@@ -75,7 +83,7 @@ func (m *Model) PredictFlat(nDocs int, flatFloats []float32, flatCatHashes []int
 	}
 
 	errBuf := getErrBuf()
-	ok := bool(C.cb_predict_flat_hashed(
+	predOK := bool(C.cb_predict_flat_hashed(
 		m.handle,
 		C.size_t(nDocs),
 		floatPtr,
@@ -91,7 +99,7 @@ func (m *Model) PredictFlat(nDocs int, flatFloats []float32, flatCatHashes []int
 	runtime.KeepAlive(flatCatHashes)
 	runtime.KeepAlive(dst)
 
-	if !ok {
+	if !predOK {
 		msg := C.GoString(&errBuf[0])
 		putErrBuf(errBuf)
 		return wrapCErr(ErrPredict, msg)
@@ -129,13 +137,17 @@ func (m *Model) PredictFlatStaged(nDocs int, flatFloats []float32, treeStart, tr
 		return nil
 	}
 
-	expectedFloats := nDocs * m.floatCount
-	if len(flatFloats) != expectedFloats {
-		return fmt.Errorf("%w: got %d float values, want %d (%d docs * %d features)",
-			ErrInvalidBatch, len(flatFloats), expectedFloats, nDocs, m.floatCount)
+	expectedFloats, ok := mulIntChecked(nDocs, m.floatCount)
+	if !ok || len(flatFloats) != expectedFloats {
+		return fmt.Errorf("%w: got %d float values, want %d docs * %d features",
+			ErrInvalidBatch, len(flatFloats), nDocs, m.floatCount)
 	}
 
-	resultSize := nDocs * m.predictionDims
+	resultSize, ok := mulIntChecked(nDocs, m.predictionDims)
+	if !ok {
+		return fmt.Errorf("%w: output dimension overflow (%d docs * %d dims)",
+			ErrInvalidBatch, nDocs, m.predictionDims)
+	}
 	if len(dst) < resultSize {
 		return fmt.Errorf("%w: got len(dst)=%d, need at least %d (%d docs * %d dims)",
 			ErrOutputBufferTooSmall, len(dst), resultSize, nDocs, m.predictionDims)
@@ -147,7 +159,7 @@ func (m *Model) PredictFlatStaged(nDocs int, flatFloats []float32, treeStart, tr
 	}
 
 	errBuf := getErrBuf()
-	ok := bool(C.cb_predict_flat_staged(
+	predOK := bool(C.cb_predict_flat_staged(
 		m.handle,
 		C.size_t(nDocs),
 		C.size_t(treeStart),
@@ -162,7 +174,7 @@ func (m *Model) PredictFlatStaged(nDocs int, flatFloats []float32, treeStart, tr
 	runtime.KeepAlive(flatFloats)
 	runtime.KeepAlive(dst)
 
-	if !ok {
+	if !predOK {
 		msg := C.GoString(&errBuf[0])
 		putErrBuf(errBuf)
 		return wrapCErr(ErrPredict, msg)

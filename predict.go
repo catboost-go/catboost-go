@@ -180,7 +180,11 @@ func (m *Model) predictBatch(
 			return nil, err
 		}
 
-		resultSize := nDocs * m.predictionDims
+		resultSize, ok := mulIntChecked(nDocs, m.predictionDims)
+		if !ok {
+			return nil, fmt.Errorf("%w: output dimension overflow (%d docs * %d dims)",
+				ErrInvalidBatch, nDocs, m.predictionDims)
+		}
 		preds := make([]float64, resultSize)
 
 		var floatPtr *C.float
@@ -189,9 +193,9 @@ func (m *Model) predictBatch(
 		}
 
 		errBuf := getErrBuf()
-		var ok bool
+		var predOK bool
 		if useStaged {
-			ok = bool(C.cb_predict_flat_staged(
+			predOK = bool(C.cb_predict_flat_staged(
 				m.handle,
 				C.size_t(nDocs),
 				C.size_t(treeStart),
@@ -204,7 +208,7 @@ func (m *Model) predictBatch(
 				C.size_t(cErrBufSize),
 			))
 		} else {
-			ok = bool(C.cb_predict_flat_hashed(
+			predOK = bool(C.cb_predict_flat_hashed(
 				m.handle,
 				C.size_t(nDocs),
 				floatPtr,
@@ -220,7 +224,7 @@ func (m *Model) predictBatch(
 		runtime.KeepAlive(flatFloats)
 		runtime.KeepAlive(preds)
 
-		if !ok {
+		if !predOK {
 			msg := C.GoString(&errBuf[0])
 			putErrBuf(errBuf)
 			return nil, wrapCErr(ErrPredict, msg)
@@ -282,7 +286,7 @@ func (m *Model) predictBatch(
 
 	var unsupported C.int
 	errBuf := getErrBuf()
-	ok := bool(C.cb_predict_ex(
+	predOK := bool(C.cb_predict_ex(
 		m.handle,
 		C.size_t(nDocs),
 		stagedFlag,
@@ -314,7 +318,7 @@ func (m *Model) predictBatch(
 	runtime.KeepAlive(embDims)
 	runtime.KeepAlive(preds)
 
-	if !ok {
+	if !predOK {
 		msg := C.GoString(&errBuf[0])
 		putErrBuf(errBuf)
 		if unsupported != 0 {
@@ -368,7 +372,11 @@ func packFloatMatrix(rows [][]float32, nDocs, floatCount int, scratch *batchScra
 	if len(rows) != nDocs {
 		return nil, fmt.Errorf("%w: got %d float rows, want %d", ErrInvalidBatch, len(rows), nDocs)
 	}
-	need := nDocs * floatCount
+	need, ok := mulIntChecked(nDocs, floatCount)
+	if !ok {
+		return nil, fmt.Errorf("%w: float batch dimension overflow (%d docs * %d features)",
+			ErrInvalidBatch, nDocs, floatCount)
+	}
 	var flat []float32
 	if scratch != nil {
 		if cap(scratch.floats) >= need {
@@ -433,7 +441,11 @@ func packNullTermStringMatrix(kind string, rows [][]string, nDocs, featCount int
 			ErrInvalidBatch, len(rows), kind, nDocs)
 	}
 
-	totalCells := nDocs * featCount
+	totalCells, ok := mulIntChecked(nDocs, featCount)
+	if !ok {
+		return nil, nil, fmt.Errorf("%w: %s batch dimension overflow (%d docs * %d features)",
+			ErrInvalidBatch, kind, nDocs, featCount)
+	}
 	var totalBytes int
 	for i, row := range rows {
 		if len(row) != featCount {
@@ -503,7 +515,12 @@ func packEmbeddingTensor(rows [][][]float32, nDocs, embCount int) ([]float32, []
 		perDocFloats += d
 	}
 
-	flat := make([]float32, nDocs*perDocFloats)
+	totalEmbFloats, ok := mulIntChecked(nDocs, perDocFloats)
+	if !ok {
+		return nil, nil, fmt.Errorf("%w: embedding batch dimension overflow (%d docs * %d values)",
+			ErrInvalidBatch, nDocs, perDocFloats)
+	}
+	flat := make([]float32, totalEmbFloats)
 	pos := 0
 	for d, row := range rows {
 		if len(row) != embCount {

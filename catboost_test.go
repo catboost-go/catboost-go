@@ -581,6 +581,9 @@ func TestLargeBatchValidationAndConcurrentStress(t *testing.T) {
 	if err := m.PredictFlat(-1, nil, nil, nil); !errors.Is(err, catboost.ErrInvalidBatch) {
 		t.Fatalf("PredictFlat(-1): got %v, want ErrInvalidBatch", err)
 	}
+	if err := m.PredictFlat(1<<62, nil, nil, nil); !errors.Is(err, catboost.ErrInvalidBatch) {
+		t.Fatalf("PredictFlat(overflow): got %v, want ErrInvalidBatch", err)
+	}
 	if err := m.PredictFlat(2, flatFloats[:3], flatHashes[:4], bigDst); !errors.Is(err, catboost.ErrInvalidBatch) {
 		t.Fatalf("PredictFlat(bad floats): got %v, want ErrInvalidBatch", err)
 	}
