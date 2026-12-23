@@ -73,15 +73,15 @@ type goldenSuite struct {
 	} `json:"emb_reg"`
 }
 
-func loadGolden(t *testing.T) goldenSuite {
-	t.Helper()
+func loadGolden(tb testing.TB) goldenSuite {
+	tb.Helper()
 	b, err := os.ReadFile(filepath.Join("testdata", "golden.json"))
 	if err != nil {
-		t.Fatalf("read golden.json: %v", err)
+		tb.Fatalf("read golden.json: %v", err)
 	}
 	var g goldenSuite
 	if err := json.Unmarshal(b, &g); err != nil {
-		t.Fatalf("unmarshal golden.json: %v", err)
+		tb.Fatalf("unmarshal golden.json: %v", err)
 	}
 	return g
 }

@@ -6,6 +6,12 @@
 
 Fast, concurrent-safe, zero-dependency Go bindings for the official CatBoost C API (`libcatboostmodel`).
 
+## Motivation
+
+Existing Go wrappers around CatBoost work well for offline scripts and basic inference, but high-throughput, latency-sensitive services — such as **search and recommendation ranking, real-time bidding, and fraud scoring** — typically run into FFI and GC bottlenecks on large batches: thousands of per-row `runtime.cgocall` transitions, repeated `C.CString` allocations on the C heap, rigid compile-time `-lcatboostmodel` linking, or violations of Go's strict CGO pointer passing rules.
+
+`catboost-go` rethinks the Go ↔ `libcatboostmodel` boundary from scratch: it keeps ergonomic runtime `dlopen` loading and a familiar 2D slice API for quick integration, while adding a zero-allocation `PredictFlat` + `HashCatFeature` pipeline built for production workloads.
+
 ## Highlights
 
 - **Zero external dependencies** in `go.mod` (standard library + CGO only).
