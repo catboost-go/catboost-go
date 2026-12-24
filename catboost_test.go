@@ -255,7 +255,7 @@ func TestFloatRegressorParityAndZeroAlloc(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
-	if allocs != 0 {
+	if !raceEnabled && allocs != 0 {
 		t.Fatalf("PredictFlat allocated %.2f allocs/op, want 0", allocs)
 	}
 
@@ -264,7 +264,7 @@ func TestFloatRegressorParityAndZeroAlloc(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
-	if stagedAllocs != 0 {
+	if !raceEnabled && stagedAllocs != 0 {
 		t.Fatalf("PredictFlatStaged allocated %.2f allocs/op, want 0", stagedAllocs)
 	}
 
@@ -318,7 +318,7 @@ func TestCatClassifierIgnoredColumnsAndHashedParity(t *testing.T) {
 		_ = catboost.HashCatFeature("express_category_value")
 		_ = catboost.HashCatFeatures(flatStrings, batchHashes)
 	})
-	if hashAllocs != 0 {
+	if !raceEnabled && hashAllocs != 0 {
 		t.Fatalf("HashCatFeature / HashCatFeatures allocated %.2f allocs/op, want 0", hashAllocs)
 	}
 
@@ -340,7 +340,7 @@ func TestCatClassifierIgnoredColumnsAndHashedParity(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
-	if flatAllocs != 0 {
+	if !raceEnabled && flatAllocs != 0 {
 		t.Fatalf("PredictFlat(with cats) allocated %.2f allocs/op, want 0", flatAllocs)
 	}
 

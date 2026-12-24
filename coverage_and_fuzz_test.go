@@ -261,6 +261,71 @@ func TestClosedModelAndValidationEdgeCases(t *testing.T) {
 	}
 }
 
+func TestHighLevelSingleAllocContract(t *testing.T) {
+	g := loadGolden(t)
+
+	fm, err := catboost.LoadFromFile(filepath.Join("testdata", g.FloatReg.File))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fm.Close()
+
+	cm, err := catboost.LoadFromFile(filepath.Join("testdata", g.CatClf.File))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cm.Close()
+
+	tm, err := catboost.LoadFromFile(filepath.Join("testdata", g.TextClf.File))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tm.Close()
+
+	em, err := catboost.LoadFromFile(filepath.Join("testdata", g.EmbReg.File))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer em.Close()
+
+	cases := []struct {
+		name string
+		fn   func() error
+	}{
+		{"FloatOnly.Predict", func() error { _, e := fm.Predict(g.FloatReg.Floats, nil); return e }},
+		{"FloatOnly.PredictSingle", func() error { _, e := fm.PredictSingle(g.FloatReg.Floats[0], nil); return e }},
+		{"FloatCat.Predict", func() error { _, e := cm.Predict(g.CatClf.Floats, g.CatClf.Cats); return e }},
+		{"FloatCat.PredictStaged", func() error { _, e := cm.PredictStaged(g.CatClf.Floats, g.CatClf.Cats, 1, 7); return e }},
+		{"FloatCat.PredictSingle", func() error { _, e := cm.PredictSingle(g.CatClf.Floats[0], g.CatClf.Cats[0]); return e }},
+		{"Text.PredictText", func() error { _, e := tm.PredictText(g.TextClf.Floats, g.TextClf.Cats, g.TextClf.Texts); return e }},
+		{"Text.PredictTextStaged", func() error {
+			_, e := tm.PredictTextStaged(g.TextClf.Floats, g.TextClf.Cats, g.TextClf.Texts, 0, 5)
+			return e
+		}},
+		{"Text.PredictSingleText", func() error {
+			_, e := tm.PredictSingleText(g.TextClf.Floats[0], g.TextClf.Cats[0], g.TextClf.Texts[0])
+			return e
+		}},
+		{"Emb.PredictEmbeddings", func() error { _, e := em.PredictEmbeddings(g.EmbReg.Floats, nil, nil, g.EmbReg.Embeddings); return e }},
+		{"Emb.PredictEmbeddingsStaged", func() error {
+			_, e := em.PredictEmbeddingsStaged(g.EmbReg.Floats, nil, nil, g.EmbReg.Embeddings, 0, 6)
+			return e
+		}},
+	}
+
+	for _, tc := range cases {
+		allocs := testing.AllocsPerRun(100, func() {
+			if err := tc.fn(); err != nil {
+				t.Fatalf("%s: %v", tc.name, err)
+			}
+		})
+		// Under -race, Go's sync.Pool.Put intentionally drops 1 in 4 items (src/sync/pool.go).
+		if !raceEnabled && allocs != 1 {
+			t.Fatalf("%s allocated %.2f allocs/op, want exactly 1 (returned []float64 slice only)", tc.name, allocs)
+		}
+	}
+}
+
 func TestHashBatchEdgeCasesAndHeapFallback(t *testing.T) {
 	_ = catboost.HashCatFeature("")
 	if out := catboost.HashCatFeatures(nil, nil); len(out) != 0 {
@@ -368,6 +433,7 @@ func FuzzHashCatFeature(f *testing.F) {
 func FuzzPredictFlatVsPredictParity(f *testing.F) {
 	f.Add(float32(0.5), float32(-1.0), float32(0.0), "eu", "ent")
 	f.Add(float32(math.NaN()), float32(1e6), float32(-1e-6), "", "free")
+	f.Add(float32(-0.25), float32(3.14), float32(42.0), "bin\x00cat\x00a", "bin\x00cat\x00b")
 
 	g := loadGolden(f)
 	m, err := catboost.LoadFromFile(filepath.Join("testdata", g.CatClf.File))
@@ -377,10 +443,6 @@ func FuzzPredictFlatVsPredictParity(f *testing.F) {
 	f.Cleanup(func() { _ = m.Close() })
 
 	f.Fuzz(func(t *testing.T, f0, f1, f2 float32, c0, c1 string) {
-		// String-based C API CalcModelPrediction expects null-terminated C strings.
-		if strings.IndexByte(c0, 0) >= 0 || strings.IndexByte(c1, 0) >= 0 {
-			return
-		}
 		floats2D := [][]float32{{f0, f1, f2}}
 		cats2D := [][]string{{c0, c1}}
 

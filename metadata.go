@@ -156,15 +156,18 @@ func (m *Model) EmbeddingFeatureIndices() ([]int, error) {
 
 	var cIndices *C.size_t
 	var cCount C.size_t
-	var unsupported C.int
-	var errBuf [cErrBufSize]C.char
+	errBuf := getErrBuf()
 
-	if !C.cb_get_embedding_feature_indices(m.handle, &cIndices, &cCount, &unsupported, &errBuf[0], C.size_t(len(errBuf))) {
-		if unsupported != 0 {
-			return nil, wrapCErr(ErrSymbolNotAvailable, C.GoString(&errBuf[0]))
+	status := C.cb_get_embedding_feature_indices(m.handle, &cIndices, &cCount, &errBuf[0], C.size_t(cErrBufSize))
+	if status != C.CB_OK {
+		msg := C.GoString(&errBuf[0])
+		putErrBuf(errBuf)
+		if status == C.CB_ERR_UNSUPPORTED {
+			return nil, wrapCErr(ErrSymbolNotAvailable, msg)
 		}
-		return nil, wrapCErr(ErrMetadata, C.GoString(&errBuf[0]))
+		return nil, wrapCErr(ErrMetadata, msg)
 	}
+	putErrBuf(errBuf)
 	return copyAndFreeSizeTSlice(cIndices, cCount), nil
 }
 
@@ -256,14 +259,12 @@ func (m *Model) LookupInfoValue(key string) (string, bool) {
 		keyPtr = (*C.char)(unsafe.Pointer(unsafe.StringData(key)))
 	}
 
-	var valPtr *C.char
-	var valLen C.size_t
-	ok := bool(C.cb_lookup_info_value(m.handle, keyPtr, C.size_t(len(key)), &valPtr, &valLen))
+	view := C.cb_lookup_info_value(m.handle, keyPtr, C.size_t(len(key)))
 	runtime.KeepAlive(key)
-	if !ok || valPtr == nil || uint64(valLen) > math.MaxInt32 {
+	if view.found == 0 || view.ptr == nil || uint64(view.len) > math.MaxInt32 {
 		return "", false
 	}
-	return C.GoStringN(valPtr, C.int(valLen)), true
+	return C.GoStringN(view.ptr, C.int(view.len)), true
 }
 
 // InfoValue returns the metadata string for key, or "" if the key is not present.

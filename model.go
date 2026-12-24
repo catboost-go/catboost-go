@@ -186,15 +186,18 @@ func (m *Model) SetPredictionType(pt PredictionType) error {
 		return ErrModelClosed
 	}
 
-	var newDims C.size_t
-	var errBuf [cErrBufSize]C.char
-	if !C.cb_set_prediction_type(m.handle, C.int(pt), &newDims, &errBuf[0], C.size_t(len(errBuf))) {
-		return wrapCErr(ErrSetPredictionType, C.GoString(&errBuf[0]))
+	errBuf := getErrBuf()
+	res := C.cb_set_prediction_type(m.handle, C.int(pt), &errBuf[0], C.size_t(cErrBufSize))
+	if res.ok == 0 {
+		msg := C.GoString(&errBuf[0])
+		putErrBuf(errBuf)
+		return wrapCErr(ErrSetPredictionType, msg)
 	}
+	putErrBuf(errBuf)
 
 	m.predictionType = pt
-	if newDims > 0 {
-		m.predictionDims = int(newDims)
+	if res.dims > 0 {
+		m.predictionDims = int(res.dims)
 	}
 	return nil
 }
@@ -212,17 +215,20 @@ func (m *Model) SetPredictionTypeString(name string) error {
 	cName := C.CString(name)
 	defer C.free(unsafe.Pointer(cName))
 
-	var newDims C.size_t
-	var errBuf [cErrBufSize]C.char
-	if !C.cb_set_prediction_type_string(m.handle, cName, &newDims, &errBuf[0], C.size_t(len(errBuf))) {
-		return wrapCErr(ErrSetPredictionType, C.GoString(&errBuf[0]))
+	errBuf := getErrBuf()
+	res := C.cb_set_prediction_type_string(m.handle, cName, &errBuf[0], C.size_t(cErrBufSize))
+	if res.ok == 0 {
+		msg := C.GoString(&errBuf[0])
+		putErrBuf(errBuf)
+		return wrapCErr(ErrSetPredictionType, msg)
 	}
+	putErrBuf(errBuf)
 
 	if pt, ok := parsePredictionTypeName(name); ok {
 		m.predictionType = pt
 	}
-	if newDims > 0 {
-		m.predictionDims = int(newDims)
+	if res.dims > 0 {
+		m.predictionDims = int(res.dims)
 	}
 	return nil
 }

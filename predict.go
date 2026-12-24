@@ -17,13 +17,18 @@ import (
 const (
 	maxPooledFloats  = 1 << 20 // 1M float32 (~4 MiB)
 	maxPooledArena   = 1 << 20 // 1 MiB string arena
-	maxPooledOffsets = 1 << 18 // 256K string offsets
+	maxPooledOffsets = 1 << 18 // 256K string offsets / lengths
+	maxPooledEmbDims = 1024
 )
 
 type batchScratch struct {
-	floats     []float32
-	catArena   []byte
-	catOffsets []C.size_t
+	floats      []float32
+	catArena    []byte
+	catOffsets  []C.size_t
+	textArena   []byte
+	textOffsets []C.size_t
+	embFloats   []float32
+	embDims     []C.size_t
 }
 
 var batchScratchPool = sync.Pool{
@@ -46,11 +51,23 @@ func releaseBatchScratch(s *batchScratch) {
 	if cap(s.catOffsets) > maxPooledOffsets {
 		s.catOffsets = nil
 	}
+	if cap(s.textArena) > maxPooledArena {
+		s.textArena = nil
+	}
+	if cap(s.textOffsets) > maxPooledOffsets {
+		s.textOffsets = nil
+	}
+	if cap(s.embFloats) > maxPooledFloats {
+		s.embFloats = nil
+	}
+	if cap(s.embDims) > maxPooledEmbDims {
+		s.embDims = nil
+	}
 	batchScratchPool.Put(s)
 }
 
 // Predict evaluates the model on a batch of documents with float and string categorical features
-// in a single CGO call.
+// in a single CGO call, allocating only the returned prediction slice.
 //
 // When the model uses 0 categorical features, cats may be nil, empty, or a slice of empty rows;
 // categorical marshaling is skipped completely.
@@ -64,20 +81,9 @@ func (m *Model) PredictStaged(floats [][]float32, cats [][]string, treeStart, tr
 	return m.predictBatch(floats, cats, nil, nil, true, treeStart, treeEnd)
 }
 
-// PredictSingle evaluates the model on a single document.
+// PredictSingle evaluates the model on a single document, allocating only the returned prediction slice.
 func (m *Model) PredictSingle(floats []float32, cats []string) ([]float64, error) {
-	var fBatch [][]float32
-	if floats != nil {
-		fBatch = [][]float32{floats}
-	}
-	var cBatch [][]string
-	if cats != nil {
-		cBatch = [][]string{cats}
-	}
-	if fBatch == nil && cBatch == nil {
-		fBatch = [][]float32{{}}
-	}
-	return m.predictBatch(fBatch, cBatch, nil, nil, false, 0, 0)
+	return m.predictSingleDoc(floats, cats, nil, false)
 }
 
 // PredictText evaluates the model on a batch of documents containing float, categorical,
@@ -91,9 +97,10 @@ func (m *Model) PredictTextStaged(floats [][]float32, cats [][]string, texts [][
 	return m.predictBatch(floats, cats, texts, nil, true, treeStart, treeEnd)
 }
 
-// PredictSingleText evaluates the model on a single document containing text features.
+// PredictSingleText evaluates the model on a single document containing text features,
+// allocating only the returned prediction slice.
 func (m *Model) PredictSingleText(floats []float32, cats []string, texts []string) ([]float64, error) {
-	return m.PredictText([][]float32{floats}, [][]string{cats}, [][]string{texts})
+	return m.predictSingleDoc(floats, cats, texts, true)
 }
 
 // PredictEmbeddings evaluates the model on a batch of documents containing float, categorical,
@@ -134,6 +141,155 @@ func (m *Model) ReshapePredictions(preds []float64) ([][]float64, error) {
 	return out, nil
 }
 
+func (m *Model) predictSingleDoc(floats []float32, cats []string, texts []string, withText bool) ([]float64, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	if m.handle == nil {
+		return nil, ErrModelClosed
+	}
+	if m.embeddingCount > 0 {
+		return nil, fmt.Errorf("%w: model expects %d embedding features; use PredictEmbeddings",
+			ErrInvalidBatch, m.embeddingCount)
+	}
+	if !withText && m.textCount > 0 {
+		return nil, fmt.Errorf("%w: model expects %d text features; use PredictSingleText or PredictText",
+			ErrInvalidBatch, m.textCount)
+	}
+	if len(floats) != m.floatCount {
+		return nil, fmt.Errorf("%w: got %d float features, want %d", ErrInvalidBatch, len(floats), m.floatCount)
+	}
+	if len(cats) != m.catCount {
+		return nil, fmt.Errorf("%w: got %d categorical features, want %d", ErrInvalidBatch, len(cats), m.catCount)
+	}
+	if withText && len(texts) != m.textCount {
+		return nil, fmt.Errorf("%w: got %d text features, want %d", ErrInvalidBatch, len(texts), m.textCount)
+	}
+
+	preds := make([]float64, m.predictionDims)
+
+	var floatPtr *C.float
+	if len(floats) > 0 {
+		floatPtr = (*C.float)(unsafe.SliceData(floats))
+	}
+
+	if !withText && m.textCount == 0 {
+		errBuf := getErrBuf()
+		var predOK bool
+		if m.catCount == 0 {
+			predOK = bool(C.cb_predict_flat_hashed(
+				m.handle,
+				1,
+				floatPtr,
+				C.size_t(m.floatCount),
+				nil,
+				0,
+				(*C.double)(unsafe.SliceData(preds)),
+				C.size_t(len(preds)),
+				&errBuf[0],
+				C.size_t(cErrBufSize),
+			))
+		} else {
+			scratch := acquireBatchScratch()
+			catPacked, catLengths := packLengthStringRow(cats, &scratch.catArena, &scratch.catOffsets)
+			var catPackedPtr *C.char
+			if len(catPacked) > 0 {
+				catPackedPtr = (*C.char)(unsafe.Pointer(unsafe.SliceData(catPacked)))
+			}
+			predOK = bool(C.cb_predict_packed_cats(
+				m.handle,
+				1,
+				floatPtr,
+				C.size_t(m.floatCount),
+				catPackedPtr,
+				unsafe.SliceData(catLengths),
+				C.size_t(m.catCount),
+				(*C.double)(unsafe.SliceData(preds)),
+				C.size_t(len(preds)),
+				&errBuf[0],
+				C.size_t(cErrBufSize),
+			))
+			runtime.KeepAlive(catPacked)
+			runtime.KeepAlive(catLengths)
+			releaseBatchScratch(scratch)
+		}
+		runtime.KeepAlive(floats)
+		runtime.KeepAlive(preds)
+
+		if !predOK {
+			msg := C.GoString(&errBuf[0])
+			putErrBuf(errBuf)
+			return nil, wrapCErr(ErrPredict, msg)
+		}
+		putErrBuf(errBuf)
+		return preds, nil
+	}
+
+	scratch := acquireBatchScratch()
+	defer releaseBatchScratch(scratch)
+
+	var catArenaPtr *C.char
+	var catOffsetsPtr *C.size_t
+	var catArena []byte
+	var catOffsets []C.size_t
+	if m.catCount > 0 {
+		catArena, catOffsets = packNullTermStringRow(cats, &scratch.catArena, &scratch.catOffsets)
+		catArenaPtr = (*C.char)(unsafe.Pointer(unsafe.SliceData(catArena)))
+		catOffsetsPtr = unsafe.SliceData(catOffsets)
+	}
+
+	var textArenaPtr *C.char
+	var textOffsetsPtr *C.size_t
+	var textArena []byte
+	var textOffsets []C.size_t
+	if m.textCount > 0 {
+		textArena, textOffsets = packNullTermStringRow(texts, &scratch.textArena, &scratch.textOffsets)
+		textArenaPtr = (*C.char)(unsafe.Pointer(unsafe.SliceData(textArena)))
+		textOffsetsPtr = unsafe.SliceData(textOffsets)
+	}
+
+	errBuf := getErrBuf()
+	status := C.cb_predict_ex(
+		m.handle,
+		1,
+		0,
+		0,
+		0,
+		floatPtr,
+		C.size_t(m.floatCount),
+		catArenaPtr,
+		catOffsetsPtr,
+		C.size_t(m.catCount),
+		textArenaPtr,
+		textOffsetsPtr,
+		C.size_t(m.textCount),
+		nil,
+		nil,
+		0,
+		(*C.double)(unsafe.SliceData(preds)),
+		C.size_t(len(preds)),
+		&errBuf[0],
+		C.size_t(cErrBufSize),
+	)
+	runtime.KeepAlive(floats)
+	runtime.KeepAlive(catArena)
+	runtime.KeepAlive(catOffsets)
+	runtime.KeepAlive(textArena)
+	runtime.KeepAlive(textOffsets)
+	runtime.KeepAlive(preds)
+
+	if status != C.CB_OK {
+		msg := C.GoString(&errBuf[0])
+		putErrBuf(errBuf)
+		if status == C.CB_ERR_UNSUPPORTED {
+			return nil, wrapCErr(ErrSymbolNotAvailable, msg)
+		}
+		return nil, wrapCErr(ErrPredict, msg)
+	}
+	putErrBuf(errBuf)
+	return preds, nil
+}
+
 func (m *Model) predictBatch(
 	floats [][]float32,
 	cats [][]string,
@@ -167,8 +323,12 @@ func (m *Model) predictBatch(
 		return nil, err
 	}
 
-	// Fast path: when there are no categorical, text, or embedding features,
-	// go straight through the hashed/flat bridge without touching string packing at all.
+	var floatPtr *C.float
+	if len(flatFloats) > 0 {
+		floatPtr = (*C.float)(unsafe.SliceData(flatFloats))
+	}
+
+	// Fast path 1: float-only model (0 categorical, 0 text, 0 embedding).
 	if m.catCount == 0 && m.textCount == 0 && m.embeddingCount == 0 {
 		if err := validateEmptyStringMatrix("categorical", cats, nDocs); err != nil {
 			return nil, err
@@ -186,11 +346,6 @@ func (m *Model) predictBatch(
 				ErrInvalidBatch, nDocs, m.predictionDims)
 		}
 		preds := make([]float64, resultSize)
-
-		var floatPtr *C.float
-		if len(flatFloats) > 0 {
-			floatPtr = (*C.float)(unsafe.SliceData(flatFloats))
-		}
 
 		errBuf := getErrBuf()
 		var predOK bool
@@ -233,28 +388,84 @@ func (m *Model) predictBatch(
 		return preds, nil
 	}
 
-	catArena, catOffsets, err := packNullTermStringMatrix("categorical", cats, nDocs, m.catCount, scratch)
+	// Fast path 2: tabular float + categorical model (no text, no embeddings, non-staged).
+	// Uses length-delimited string packing (binary-safe, no NUL terminators) and hashes
+	// inside C with per-column deduplication in a single CGO call (1 Go heap alloc: preds).
+	if !useStaged && m.catCount > 0 && m.textCount == 0 && m.embeddingCount == 0 {
+		if err := validateEmptyStringMatrix("text", texts, nDocs); err != nil {
+			return nil, err
+		}
+		if err := validateEmptyEmbeddingMatrix(embeddings, nDocs); err != nil {
+			return nil, err
+		}
+
+		catPacked, catLengths, err := packLengthStringMatrix("categorical", cats, nDocs, m.catCount, &scratch.catArena, &scratch.catOffsets)
+		if err != nil {
+			return nil, err
+		}
+
+		resultSize, ok := mulIntChecked(nDocs, m.predictionDims)
+		if !ok {
+			return nil, fmt.Errorf("%w: output dimension overflow (%d docs * %d dims)",
+				ErrInvalidBatch, nDocs, m.predictionDims)
+		}
+		preds := make([]float64, resultSize)
+
+		var catPackedPtr *C.char
+		if len(catPacked) > 0 {
+			catPackedPtr = (*C.char)(unsafe.Pointer(unsafe.SliceData(catPacked)))
+		}
+
+		errBuf := getErrBuf()
+		predOK := bool(C.cb_predict_packed_cats(
+			m.handle,
+			C.size_t(nDocs),
+			floatPtr,
+			C.size_t(m.floatCount),
+			catPackedPtr,
+			unsafe.SliceData(catLengths),
+			C.size_t(m.catCount),
+			(*C.double)(unsafe.SliceData(preds)),
+			C.size_t(resultSize),
+			&errBuf[0],
+			C.size_t(cErrBufSize),
+		))
+		runtime.KeepAlive(flatFloats)
+		runtime.KeepAlive(catPacked)
+		runtime.KeepAlive(catLengths)
+		runtime.KeepAlive(preds)
+
+		if !predOK {
+			msg := C.GoString(&errBuf[0])
+			putErrBuf(errBuf)
+			return nil, wrapCErr(ErrPredict, msg)
+		}
+		putErrBuf(errBuf)
+		return preds, nil
+	}
+
+	// General path: staged categorical, text, and/or embedding evaluation (all pooled -> 1 Go heap alloc: preds).
+	catArena, catOffsets, err := packNullTermStringMatrix("categorical", cats, nDocs, m.catCount, &scratch.catArena, &scratch.catOffsets)
 	if err != nil {
 		return nil, err
 	}
 
-	textArena, textOffsets, err := packNullTermStringMatrix("text", texts, nDocs, m.textCount, nil)
+	textArena, textOffsets, err := packNullTermStringMatrix("text", texts, nDocs, m.textCount, &scratch.textArena, &scratch.textOffsets)
 	if err != nil {
 		return nil, err
 	}
 
-	flatEmbs, embDims, err := packEmbeddingTensor(embeddings, nDocs, m.embeddingCount)
+	flatEmbs, embDims, err := packEmbeddingTensor(embeddings, nDocs, m.embeddingCount, scratch)
 	if err != nil {
 		return nil, err
 	}
 
-	resultSize := nDocs * m.predictionDims
+	resultSize, ok := mulIntChecked(nDocs, m.predictionDims)
+	if !ok {
+		return nil, fmt.Errorf("%w: output dimension overflow (%d docs * %d dims)",
+			ErrInvalidBatch, nDocs, m.predictionDims)
+	}
 	preds := make([]float64, resultSize)
-
-	var floatPtr *C.float
-	if len(flatFloats) > 0 {
-		floatPtr = (*C.float)(unsafe.SliceData(flatFloats))
-	}
 
 	var catArenaPtr *C.char
 	var catOffsetsPtr *C.size_t
@@ -284,9 +495,8 @@ func (m *Model) predictBatch(
 		stagedFlag = 1
 	}
 
-	var unsupported C.int
 	errBuf := getErrBuf()
-	predOK := bool(C.cb_predict_ex(
+	status := C.cb_predict_ex(
 		m.handle,
 		C.size_t(nDocs),
 		stagedFlag,
@@ -303,12 +513,11 @@ func (m *Model) predictBatch(
 		embPtr,
 		embDimsPtr,
 		C.size_t(m.embeddingCount),
-		&unsupported,
 		(*C.double)(unsafe.SliceData(preds)),
 		C.size_t(resultSize),
 		&errBuf[0],
 		C.size_t(cErrBufSize),
-	))
+	)
 	runtime.KeepAlive(flatFloats)
 	runtime.KeepAlive(catArena)
 	runtime.KeepAlive(catOffsets)
@@ -318,10 +527,10 @@ func (m *Model) predictBatch(
 	runtime.KeepAlive(embDims)
 	runtime.KeepAlive(preds)
 
-	if !predOK {
+	if status != C.CB_OK {
 		msg := C.GoString(&errBuf[0])
 		putErrBuf(errBuf)
-		if unsupported != 0 {
+		if status == C.CB_ERR_UNSUPPORTED {
 			return nil, wrapCErr(ErrSymbolNotAvailable, msg)
 		}
 		return nil, wrapCErr(ErrPredict, msg)
@@ -378,15 +587,11 @@ func packFloatMatrix(rows [][]float32, nDocs, floatCount int, scratch *batchScra
 			ErrInvalidBatch, nDocs, floatCount)
 	}
 	var flat []float32
-	if scratch != nil {
-		if cap(scratch.floats) >= need {
-			flat = scratch.floats[:need]
-		} else {
-			flat = make([]float32, need)
-			scratch.floats = flat
-		}
+	if cap(scratch.floats) >= need {
+		flat = scratch.floats[:need]
 	} else {
 		flat = make([]float32, need)
+		scratch.floats = flat
 	}
 	for i, row := range rows {
 		if len(row) != floatCount {
@@ -432,7 +637,135 @@ func validateEmptyEmbeddingMatrix(rows [][][]float32, nDocs int) error {
 	return nil
 }
 
-func packNullTermStringMatrix(kind string, rows [][]string, nDocs, featCount int, scratch *batchScratch) ([]byte, []C.size_t, error) {
+func packLengthStringRow(row []string, arenaSlot *[]byte, lenSlot *[]C.size_t) ([]byte, []C.size_t) {
+	n := len(row)
+	var totalBytes int
+	for _, s := range row {
+		totalBytes += len(s)
+	}
+
+	var arena []byte
+	if cap(*arenaSlot) >= totalBytes {
+		arena = (*arenaSlot)[:totalBytes]
+	} else {
+		arena = make([]byte, totalBytes)
+		*arenaSlot = arena
+	}
+
+	var lengths []C.size_t
+	if cap(*lenSlot) >= n {
+		lengths = (*lenSlot)[:n]
+	} else {
+		lengths = make([]C.size_t, n)
+		*lenSlot = lengths
+	}
+
+	pos := 0
+	for i, s := range row {
+		lengths[i] = C.size_t(len(s))
+		copy(arena[pos:], s)
+		pos += len(s)
+	}
+	return arena, lengths
+}
+
+func packNullTermStringRow(row []string, arenaSlot *[]byte, offSlot *[]C.size_t) ([]byte, []C.size_t) {
+	n := len(row)
+	var totalBytes int
+	for _, s := range row {
+		totalBytes += len(s) + 1
+	}
+
+	var arena []byte
+	if cap(*arenaSlot) >= totalBytes {
+		arena = (*arenaSlot)[:totalBytes]
+	} else {
+		arena = make([]byte, totalBytes)
+		*arenaSlot = arena
+	}
+
+	var offsets []C.size_t
+	if cap(*offSlot) >= n {
+		offsets = (*offSlot)[:n]
+	} else {
+		offsets = make([]C.size_t, n)
+		*offSlot = offsets
+	}
+
+	pos := 0
+	for i, s := range row {
+		offsets[i] = C.size_t(pos)
+		copy(arena[pos:], s)
+		arena[pos+len(s)] = 0
+		pos += len(s) + 1
+	}
+	return arena, offsets
+}
+
+func packLengthStringMatrix(
+	kind string,
+	rows [][]string,
+	nDocs, featCount int,
+	arenaSlot *[]byte,
+	lenSlot *[]C.size_t,
+) ([]byte, []C.size_t, error) {
+	if len(rows) != nDocs {
+		return nil, nil, fmt.Errorf("%w: got %d %s rows, want %d",
+			ErrInvalidBatch, len(rows), kind, nDocs)
+	}
+	totalCells, ok := mulIntChecked(nDocs, featCount)
+	if !ok {
+		return nil, nil, fmt.Errorf("%w: %s batch dimension overflow (%d docs * %d features)",
+			ErrInvalidBatch, kind, nDocs, featCount)
+	}
+
+	var totalBytes int
+	for i, row := range rows {
+		if len(row) != featCount {
+			return nil, nil, fmt.Errorf("%w: %s row %d has %d features, want %d",
+				ErrInvalidBatch, kind, i, len(row), featCount)
+		}
+		for _, s := range row {
+			totalBytes += len(s)
+		}
+	}
+
+	var arena []byte
+	if cap(*arenaSlot) >= totalBytes {
+		arena = (*arenaSlot)[:totalBytes]
+	} else {
+		arena = make([]byte, totalBytes)
+		*arenaSlot = arena
+	}
+
+	var lengths []C.size_t
+	if cap(*lenSlot) >= totalCells {
+		lengths = (*lenSlot)[:totalCells]
+	} else {
+		lengths = make([]C.size_t, totalCells)
+		*lenSlot = lengths
+	}
+
+	pos := 0
+	cell := 0
+	for _, row := range rows {
+		for _, s := range row {
+			lengths[cell] = C.size_t(len(s))
+			copy(arena[pos:], s)
+			pos += len(s)
+			cell++
+		}
+	}
+	return arena, lengths, nil
+}
+
+func packNullTermStringMatrix(
+	kind string,
+	rows [][]string,
+	nDocs, featCount int,
+	arenaSlot *[]byte,
+	offSlot *[]C.size_t,
+) ([]byte, []C.size_t, error) {
 	if featCount == 0 {
 		return nil, nil, validateEmptyStringMatrix(kind, rows, nDocs)
 	}
@@ -446,6 +779,7 @@ func packNullTermStringMatrix(kind string, rows [][]string, nDocs, featCount int
 		return nil, nil, fmt.Errorf("%w: %s batch dimension overflow (%d docs * %d features)",
 			ErrInvalidBatch, kind, nDocs, featCount)
 	}
+
 	var totalBytes int
 	for i, row := range rows {
 		if len(row) != featCount {
@@ -458,23 +792,19 @@ func packNullTermStringMatrix(kind string, rows [][]string, nDocs, featCount int
 	}
 
 	var arena []byte
-	var offsets []C.size_t
-	if scratch != nil {
-		if cap(scratch.catArena) >= totalBytes {
-			arena = scratch.catArena[:totalBytes]
-		} else {
-			arena = make([]byte, totalBytes)
-			scratch.catArena = arena
-		}
-		if cap(scratch.catOffsets) >= totalCells {
-			offsets = scratch.catOffsets[:totalCells]
-		} else {
-			offsets = make([]C.size_t, totalCells)
-			scratch.catOffsets = offsets
-		}
+	if cap(*arenaSlot) >= totalBytes {
+		arena = (*arenaSlot)[:totalBytes]
 	} else {
 		arena = make([]byte, totalBytes)
+		*arenaSlot = arena
+	}
+
+	var offsets []C.size_t
+	if cap(*offSlot) >= totalCells {
+		offsets = (*offSlot)[:totalCells]
+	} else {
 		offsets = make([]C.size_t, totalCells)
+		*offSlot = offsets
 	}
 
 	pos := 0
@@ -491,7 +821,7 @@ func packNullTermStringMatrix(kind string, rows [][]string, nDocs, featCount int
 	return arena, offsets, nil
 }
 
-func packEmbeddingTensor(rows [][][]float32, nDocs, embCount int) ([]float32, []C.size_t, error) {
+func packEmbeddingTensor(rows [][][]float32, nDocs, embCount int, scratch *batchScratch) ([]float32, []C.size_t, error) {
 	if embCount == 0 {
 		return nil, nil, validateEmptyEmbeddingMatrix(rows, nDocs)
 	}
@@ -500,7 +830,14 @@ func packEmbeddingTensor(rows [][][]float32, nDocs, embCount int) ([]float32, []
 			ErrInvalidBatch, len(rows), nDocs)
 	}
 
-	dims := make([]C.size_t, embCount)
+	var dims []C.size_t
+	if cap(scratch.embDims) >= embCount {
+		dims = scratch.embDims[:embCount]
+	} else {
+		dims = make([]C.size_t, embCount)
+		scratch.embDims = dims
+	}
+
 	var perDocFloats int
 	for e := range embCount {
 		if len(rows[0]) != embCount {
@@ -520,7 +857,14 @@ func packEmbeddingTensor(rows [][][]float32, nDocs, embCount int) ([]float32, []
 		return nil, nil, fmt.Errorf("%w: embedding batch dimension overflow (%d docs * %d values)",
 			ErrInvalidBatch, nDocs, perDocFloats)
 	}
-	flat := make([]float32, totalEmbFloats)
+	var flat []float32
+	if cap(scratch.embFloats) >= totalEmbFloats {
+		flat = scratch.embFloats[:totalEmbFloats]
+	} else {
+		flat = make([]float32, totalEmbFloats)
+		scratch.embFloats = flat
+	}
+
 	pos := 0
 	for d, row := range rows {
 		if len(row) != embCount {

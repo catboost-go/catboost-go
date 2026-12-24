@@ -150,10 +150,10 @@ Models: synthetic regressors with **64 float features, 100 oblivious trees (dept
 
 | Batch (`docs`) | `mirecl` `Predict` | `catboost-go` `Predict` (`[][]string`) | `catboost-go` `PredictFlat` (`0 allocs/op`) | Speedup (`PredictFlat`) |
 |---:|---:|---:|---:|---:|
-| `1` | `1.23 µs` (`1 alloc`) | `1.02 µs` (`2 allocs`) | **`0.90 µs` (`0 B/op`, `0 allocs`)** | **1.36x** |
-| `150` | `37.5 µs` (`1 alloc`) | `22.7 µs` (`2 allocs`) | **`19.5 µs` (`0 B/op`, `0 allocs`)** | **1.92x** |
-| `1,000` | `238.6 µs` (`1 alloc`) | `136.4 µs` (`2 allocs`) | **`116.5 µs` (`0 B/op`, `0 allocs`)** | **2.05x** |
-| `4,000` | `929.8 µs` (`1 alloc`) | `541.3 µs` (`2 allocs`) | **`448.1 µs` (`0 allocs`)** | **2.07x** |
+| `1` | `1.21 µs` (`1 alloc`) | `0.94 µs` (`1 alloc`) | **`0.87 µs` (`0 B/op`, `0 allocs`)** | **1.39x** |
+| `150` | `36.1 µs` (`1 alloc`) | `20.4 µs` (`1 alloc`) | **`19.0 µs` (`0 B/op`, `0 allocs`)** | **1.90x** |
+| `1,000` | `228.7 µs` (`1 alloc`) | `121.5 µs` (`1 alloc`) | **`113.9 µs` (`0 B/op`, `0 allocs`)** | **2.01x** |
+| `4,000` | `909.0 µs` (`1 alloc`) | `475.2 µs` (`1 alloc`) | **`435.3 µs` (`0 allocs`)** | **2.09x** |
 
 ### 64 Float Features, 0 Categorical Features (100 trees, depth 6)
 
