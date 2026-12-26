@@ -9,7 +9,7 @@
 
 #define CATBOOST_APPLIER_MAJOR 1
 #define CATBOOST_APPLIER_MINOR 2
-#define CATBOOST_APPLIER_FIX 8
+#define CATBOOST_APPLIER_FIX 10
 
 #if defined(__cplusplus)
 extern "C" {
@@ -57,6 +57,7 @@ CATBOOST_API const char *GetErrorString(void);
 
 CATBOOST_API bool LoadFullModelFromFile(ModelCalcerHandle *modelHandle, const char *filename);
 CATBOOST_API bool LoadFullModelFromBuffer(ModelCalcerHandle *modelHandle, const void *binaryBuffer, size_t binaryBufferSize);
+CATBOOST_API bool LoadFullModelZeroCopy(ModelCalcerHandle *modelHandle, const void *binaryBuffer, size_t binaryBufferSize);
 
 CATBOOST_API bool EnableGPUEvaluation(ModelCalcerHandle *modelHandle, int deviceId);
 CATBOOST_API bool GetSupportedEvaluatorTypes(

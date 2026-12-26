@@ -17,13 +17,14 @@ Existing Go wrappers around CatBoost work well for offline scripts and basic inf
 - **Zero external dependencies** in `go.mod` (standard library + CGO only).
 - **Single CGO call per batch:** row pointer tables are assembled inside C on stack scratch buffers (for batches up to 256 documents) or a single contiguous allocation for larger batches, eliminating `(3 + 2*C)*N + 8` `runtime.cgocall` transitions and thousands of C `malloc`/`free` calls per request.
 - **Zero-allocation hot path (`PredictFlat` + `HashCatFeature`):** pre-hash string or integer categorical features without `C.CString` and evaluate directly into caller-managed `[]float64` buffers (`0 B/op`, `0 allocs/op`).
+- **Zero-copy model loading (`LoadFromMmap` & `LoadFromBufferZeroCopy`):** initialize models ~7x faster directly over read-only OS `mmap` pages or pinned byte buffers without duplicating tree arrays on the C++ heap (supported on `libcatboostmodel >= v1.2.9`, with graceful fallback awareness on `1.2.8`).
 - **Strict CGO & thread safety:**
   - Verified under `GOEXPERIMENT=cgocheck2` and `go test -race` (no Go pointers stored in C heap).
   - Thread-local C++ exception messages (`GetErrorString()`) are captured immediately inside the failing C call on the same OS thread `M`, without fragile substring filters or `runtime.LockOSThread()` overhead.
   - All native arrays returned by metadata inspection (`FloatFeatureIndices`, `CatFeatureIndices`, `UsedFeatureNames`, `SupportedEvaluatorTypes`) are copied into Go memory before deterministic C deallocation.
   - `Model.Close()` coordinates with in-flight readers via `sync.RWMutex` to prevent use-after-free crashes.
 - **Runtime `dlopen` loading:** services importing `catboost-go` compile, vet, and lint even on machines where `libcatboostmodel` is not installed.
-- **Full C API coverage:** regression, binary & multiclass classification, ranking, `RawFormulaVal`, `Probability`, `MultiProbability`, `Class`, `Exponent`, `RMSEWithUncertainty`, staged tree evaluation `[treeStart, treeEnd)`, text features, embedding features, model metadata, and GPU evaluation.
+- **Full C API coverage:** regression, binary & multiclass classification, ranking, `RawFormulaVal`, `Probability`, `MultiProbability`, `Class`, `Exponent`, `RMSEWithUncertainty`, staged tree evaluation `[treeStart, treeEnd)`, column-major transposed evaluation (`PredictFlatTransposed`), single-class multiclass evaluation (`PredictSpecificClass` / `PredictSpecificClassFlat`), text features, embedding features, model metadata, and GPU evaluation.
 
 ---
 
@@ -33,16 +34,20 @@ Download the prebuilt shared library from the official [CatBoost Releases](https
 
 ```bash
 # Linux (x86_64)
-curl -fsSL https://github.com/catboost/catboost/releases/download/v1.2.8/libcatboostmodel-linux-x86_64-1.2.8.so \
+curl -fsSL https://github.com/catboost/catboost/releases/download/v1.2.10/libcatboostmodel-linux-x86_64-1.2.10.so \
   -o /usr/local/lib/libcatboostmodel.so
 
 # Linux (aarch64)
-curl -fsSL https://github.com/catboost/catboost/releases/download/v1.2.8/libcatboostmodel-linux-aarch64-1.2.8.so \
+curl -fsSL https://github.com/catboost/catboost/releases/download/v1.2.10/libcatboostmodel-linux-aarch64-1.2.10.so \
   -o /usr/local/lib/libcatboostmodel.so
 
 # macOS (Universal2: Apple Silicon arm64 + Intel x86_64)
-curl -fsSL https://github.com/catboost/catboost/releases/download/v1.2.8/libcatboostmodel-darwin-universal2-1.2.8.dylib \
+curl -fsSL https://github.com/catboost/catboost/releases/download/v1.2.10/libcatboostmodel-darwin-universal2-1.2.10.dylib \
   -o /usr/local/lib/libcatboostmodel.dylib
+
+# Note: if you downloaded the macOS .dylib via a web browser instead of curl,
+# clear the Gatekeeper quarantine attribute before loading:
+# xattr -d com.apple.quarantine /usr/local/lib/libcatboostmodel.dylib
 ```
 
 ### Library Resolution Order
@@ -135,6 +140,19 @@ dst := make([]float64, nDocs*model.PredictionDimensionsCount())
 if err := model.PredictFlat(nDocs, flatFloats, flatCatHashes, dst); err != nil {
 	log.Fatal(err)
 }
+```
+
+### 3. Zero-Copy Model Loading (`LoadFromMmap` & `LoadFromBufferZeroCopy`)
+
+On `libcatboostmodel >= v1.2.9` (`catboost.SupportsZeroCopy() == true`), large `.cbm` models can be initialized directly over read-only memory-mapped files or pinned buffers without duplicating tree structures on the C++ heap:
+
+```go
+// Memory-mapped file (released automatically via munmap on Close):
+model, err := catboost.LoadFromMmap("large_model.cbm")
+if err != nil {
+	log.Fatal(err)
+}
+defer model.Close()
 ```
 
 ---

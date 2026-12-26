@@ -36,6 +36,7 @@ typedef struct {
 
 // Dynamic shared library initialization (dlopen + dlsym in one call).
 bool cb_load_library(const char *path, char *err_buf, size_t err_buf_len);
+bool cb_supports_zero_copy(void);
 
 // Model lifecycle & configuration.
 // On failure, err_buf is populated from thread-local GetErrorString() on the same OS thread
@@ -44,6 +45,14 @@ ModelCalcerHandle *cb_model_load_buffer(
     const void *buf,
     size_t buf_len,
     cb_model_meta *out_meta,
+    char *err_buf,
+    size_t err_buf_len);
+
+ModelCalcerHandle *cb_model_load_zero_copy(
+    const void *buf,
+    size_t buf_len,
+    cb_model_meta *out_meta,
+    int *out_unsupported,
     char *err_buf,
     size_t err_buf_len);
 
@@ -164,8 +173,46 @@ bool cb_predict_flat_staged(
     char *err_buf,
     size_t err_buf_len);
 
-// Single-cgocall length-delimited string categorical batch inference (hashes inside C
-// with per-column deduplication and delegates to CalcModelPredictionWithHashedCatFeatures).
+cb_status cb_predict_flat_transposed(
+    ModelCalcerHandle *handle,
+    size_t doc_count,
+    int use_staged,
+    size_t tree_start,
+    size_t tree_end,
+    const float *flat_col_floats,
+    size_t float_count,
+    double *result,
+    size_t result_size,
+    char *err_buf,
+    size_t err_buf_len);
+
+cb_status cb_predict_specific_class_hashed(
+    ModelCalcerHandle *handle,
+    size_t doc_count,
+    const float *flat_floats,
+    size_t float_count,
+    const int32_t *flat_cat_hashes,
+    size_t cat_count,
+    int class_id,
+    double *result,
+    size_t result_size,
+    char *err_buf,
+    size_t err_buf_len);
+
+cb_status cb_predict_specific_class_packed_cats(
+    ModelCalcerHandle *handle,
+    size_t doc_count,
+    const float *flat_floats,
+    size_t float_count,
+    const char *cat_packed,
+    const size_t *cat_lengths,
+    size_t cat_count,
+    int class_id,
+    double *result,
+    size_t result_size,
+    char *err_buf,
+    size_t err_buf_len);
+
 bool cb_predict_packed_cats(
     ModelCalcerHandle *handle,
     size_t doc_count,

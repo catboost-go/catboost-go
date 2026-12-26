@@ -54,6 +54,19 @@ func LoadedLibraryPath() string {
 	return loadedPath
 }
 
+// SupportsZeroCopy reports whether the loaded libcatboostmodel binary exports
+// LoadFullModelZeroCopy (available in CatBoost >= v1.2.9).
+// If the shared library has not been loaded yet, SupportsZeroCopy attempts to initialize it
+// and returns false if loading fails.
+func SupportsZeroCopy() bool {
+	if !loaderReady.Load() {
+		if err := ensureLoaded(); err != nil {
+			return false
+		}
+	}
+	return bool(C.cb_supports_zero_copy())
+}
+
 // Init loads libcatboostmodel from the given path (or resolves it automatically if path is empty).
 // Calling Init is optional; [LoadFromFile], [LoadFromBuffer], and [HashCatFeature] automatically
 // initialize the library on first use.

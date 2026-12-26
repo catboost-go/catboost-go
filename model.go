@@ -10,8 +10,11 @@ import "C"
 
 import (
 	"fmt"
+	"math"
+	"os"
 	"runtime"
 	"sync"
+	"syscall"
 	"unsafe"
 )
 
@@ -74,6 +77,10 @@ func (e EvaluatorType) String() string {
 type Model struct {
 	mu     sync.RWMutex
 	handle unsafe.Pointer
+
+	mmapData  []byte
+	pinnedBuf []byte
+	pinner    *runtime.Pinner
 
 	floatCount     int
 	catCount       int
@@ -138,6 +145,117 @@ func LoadFromFile(filename string) (*Model, error) {
 	return newModel(h, &meta), nil
 }
 
+// LoadFromBufferZeroCopy initializes a Model directly over data without copying tree weights
+// into separate C++ heap buffers (requires libcatboostmodel >= v1.2.9; returns [ErrSymbolNotAvailable]
+// on older shared libraries).
+//
+// The backing memory of data is automatically pinned via [runtime.Pinner] until [Model.Close] returns.
+// Callers must treat data as immutable while the Model remains open.
+func LoadFromBufferZeroCopy(data []byte) (*Model, error) {
+	if len(data) == 0 {
+		return nil, ErrEmptyModelBuffer
+	}
+	if err := ensureLoaded(); err != nil {
+		return nil, err
+	}
+	if !C.cb_supports_zero_copy() {
+		return nil, wrapCErr(ErrSymbolNotAvailable, "LoadFullModelZeroCopy requires libcatboostmodel >= v1.2.9")
+	}
+
+	pinner := new(runtime.Pinner)
+	rawPtr := unsafe.Pointer(unsafe.SliceData(data))
+	pinner.Pin(unsafe.SliceData(data))
+
+	var meta C.cb_model_meta
+	var unsupported C.int
+	var errBuf [cErrBufSize]C.char
+
+	h := C.cb_model_load_zero_copy(
+		rawPtr,
+		C.size_t(len(data)),
+		&meta,
+		&unsupported,
+		&errBuf[0],
+		C.size_t(len(errBuf)),
+	)
+	if h == nil {
+		pinner.Unpin()
+		if unsupported != 0 {
+			return nil, wrapCErr(ErrSymbolNotAvailable, C.GoString(&errBuf[0]))
+		}
+		return nil, wrapCErr(ErrLoadModel, C.GoString(&errBuf[0]))
+	}
+
+	m := newModel(h, &meta)
+	m.pinnedBuf = data
+	m.pinner = pinner
+	return m, nil
+}
+
+// LoadFromMmap memory-maps filename read-only via syscall.Mmap and initializes a Model
+// directly over the OS page cache via LoadFullModelZeroCopy (requires libcatboostmodel >= v1.2.9;
+// returns [ErrSymbolNotAvailable] on older shared libraries).
+//
+// The memory mapping is automatically released via syscall.Munmap when [Model.Close] is called.
+func LoadFromMmap(filename string) (*Model, error) {
+	if err := ensureLoaded(); err != nil {
+		return nil, err
+	}
+	if !C.cb_supports_zero_copy() {
+		return nil, wrapCErr(ErrSymbolNotAvailable, "LoadFullModelZeroCopy requires libcatboostmodel >= v1.2.9")
+	}
+
+	f, err := os.Open(filename)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrLoadModel, err)
+	}
+	defer f.Close()
+
+	st, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrLoadModel, err)
+	}
+	if !st.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: %q is not a regular file", ErrLoadModel, filename)
+	}
+	size := st.Size()
+	if size == 0 {
+		return nil, ErrEmptyModelBuffer
+	}
+	if size > int64(math.MaxInt) {
+		return nil, fmt.Errorf("%w: file size %d overflows int", ErrLoadModel, size)
+	}
+
+	mapped, err := syscall.Mmap(int(f.Fd()), 0, int(size), syscall.PROT_READ, syscall.MAP_SHARED)
+	if err != nil {
+		return nil, fmt.Errorf("%w: mmap %q: %w", ErrLoadModel, filename, err)
+	}
+
+	var meta C.cb_model_meta
+	var unsupported C.int
+	var errBuf [cErrBufSize]C.char
+
+	h := C.cb_model_load_zero_copy(
+		unsafe.Pointer(unsafe.SliceData(mapped)),
+		C.size_t(len(mapped)),
+		&meta,
+		&unsupported,
+		&errBuf[0],
+		C.size_t(len(errBuf)),
+	)
+	if h == nil {
+		_ = syscall.Munmap(mapped)
+		if unsupported != 0 {
+			return nil, wrapCErr(ErrSymbolNotAvailable, C.GoString(&errBuf[0]))
+		}
+		return nil, wrapCErr(ErrLoadModel, C.GoString(&errBuf[0]))
+	}
+
+	m := newModel(h, &meta)
+	m.mmapData = mapped
+	return m, nil
+}
+
 func newModel(h unsafe.Pointer, meta *C.cb_model_meta) *Model {
 	predDims := int(meta.prediction_dimensions_count)
 	if predDims <= 0 {
@@ -167,14 +285,26 @@ func newModel(h unsafe.Pointer, meta *C.cb_model_meta) *Model {
 func (m *Model) Close() error {
 	m.mu.Lock()
 	h := m.handle
+	mmapData := m.mmapData
+	pinner := m.pinner
 	m.handle = nil
+	m.mmapData = nil
+	m.pinnedBuf = nil
+	m.pinner = nil
 	m.mu.Unlock()
 
 	if h != nil {
 		runtime.SetFinalizer(m, nil)
 		C.cb_model_delete(h)
 	}
-	return nil
+	if pinner != nil {
+		pinner.Unpin()
+	}
+	var mmapErr error
+	if mmapData != nil {
+		mmapErr = syscall.Munmap(mmapData)
+	}
+	return mmapErr
 }
 
 // SetPredictionType configures the output transformation used by subsequent predictions.

@@ -9,29 +9,38 @@ on:
 permissions:
   contents: read
 
-env:
-  CATBOOST_VERSION: "1.2.8"
-
 jobs:
   test:
-    name: Test (${{ matrix.os }})
+    name: ${{ matrix.label }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       # Hosted macOS arm64 runners (macos-latest) frequently fail to provision during peak hours
       # due to GitHub hardware capacity limits. We use macos-15-intel to validate darwin/dylib
-      # loading reliably and ubuntu-24.04-arm to cover arm64 natively without queue timeouts.
+      # loading reliably, ubuntu-24.04-arm to cover arm64 natively without queue timeouts,
+      # and an explicit 1.2.8 Linux job to guarantee backward compatibility alongside 1.2.10.
       matrix:
         include:
-          - os: ubuntu-latest
+          - label: Linux x86_64 (CatBoost 1.2.10)
+            os: ubuntu-latest
+            cb_version: "1.2.10"
+            artifact: libcatboostmodel-linux-x86_64-1.2.10.so
+            lib_file: libcatboostmodel.so
+          - label: Linux arm64 (CatBoost 1.2.10)
+            os: ubuntu-24.04-arm
+            cb_version: "1.2.10"
+            artifact: libcatboostmodel-linux-aarch64-1.2.10.so
+            lib_file: libcatboostmodel.so
+          - label: macOS universal2 (CatBoost 1.2.10)
+            os: macos-15-intel
+            cb_version: "1.2.10"
+            artifact: libcatboostmodel-darwin-universal2-1.2.10.dylib
+            lib_file: libcatboostmodel.dylib
+          - label: Linux x86_64 Backward Compat (CatBoost 1.2.8)
+            os: ubuntu-latest
+            cb_version: "1.2.8"
             artifact: libcatboostmodel-linux-x86_64-1.2.8.so
             lib_file: libcatboostmodel.so
-          - os: ubuntu-24.04-arm
-            artifact: libcatboostmodel-linux-aarch64-1.2.8.so
-            lib_file: libcatboostmodel.so
-          - os: macos-15-intel
-            artifact: libcatboostmodel-darwin-universal2-1.2.8.dylib
-            lib_file: libcatboostmodel.dylib
 
     steps:
       - name: Checkout
@@ -55,7 +64,7 @@ jobs:
         run: |
           mkdir -p "${RUNNER_TEMP}/catboost-lib"
           curl -fsSL --retry 3 \
-            "https://github.com/catboost/catboost/releases/download/v${CATBOOST_VERSION}/${{ matrix.artifact }}" \
+            "https://github.com/catboost/catboost/releases/download/v${{ matrix.cb_version }}/${{ matrix.artifact }}" \
             -o "${RUNNER_TEMP}/catboost-lib/${{ matrix.lib_file }}"
 
       - name: Check formatting and vet

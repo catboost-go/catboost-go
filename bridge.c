@@ -43,6 +43,7 @@ typedef struct {
     const char *(*GetErrorString)(void);
     bool (*LoadFullModelFromFile)(ModelCalcerHandle *, const char *);
     bool (*LoadFullModelFromBuffer)(ModelCalcerHandle *, const void *, size_t);
+    bool (*LoadFullModelZeroCopy)(ModelCalcerHandle *, const void *, size_t); // optional (CatBoost >= 1.2.9)
 
     // Evaluator & prediction config
     bool (*EnableGPUEvaluation)(ModelCalcerHandle *, int);
@@ -83,7 +84,10 @@ typedef struct {
     bool (*CalcModelPredictionTextStaged)(ModelCalcerHandle *, size_t, size_t, size_t, const float **, size_t, const char ***, size_t, const char ***, size_t, double *, size_t);
     bool (*CalcModelPredictionWithHashedCatFeatures)(ModelCalcerHandle *, size_t, const float **, size_t, const int **, size_t, double *, size_t);
 
-    // Optional newer inference entry points
+    // Optional newer or specialized inference entry points
+    bool (*CalcModelPredictionFlatTransposed)(ModelCalcerHandle *, size_t, const float **, size_t, double *, size_t);
+    bool (*CalcModelPredictionFlatTransposedStaged)(ModelCalcerHandle *, size_t, size_t, size_t, const float **, size_t, double *, size_t);
+    bool (*PredictSpecificClassWithHashedCatFeatures)(ModelCalcerHandle *, size_t, const float **, size_t, const int **, size_t, int, double *, size_t);
     bool (*CalcModelPredictionTextAndEmbeddings)(ModelCalcerHandle *, size_t, const float **, size_t, const char ***, size_t, const char ***, size_t, const float ***, size_t *, size_t, double *, size_t);
     bool (*CalcModelPredictionTextAndEmbeddingsStaged)(ModelCalcerHandle *, size_t, size_t, size_t, const float **, size_t, const char ***, size_t, const char ***, size_t, const float ***, size_t *, size_t, double *, size_t);
     bool (*CalcModelPredictionWithHashedCatFeaturesAndTextFeatures)(ModelCalcerHandle *, size_t, const float **, size_t, const int **, size_t, const char ***, size_t, double *, size_t);
@@ -166,6 +170,7 @@ bool cb_load_library(const char *path, char *err_buf, size_t err_buf_len) {
     BIND_REQ(GetErrorString);
     BIND_REQ(LoadFullModelFromFile);
     BIND_REQ(LoadFullModelFromBuffer);
+    BIND_OPT(LoadFullModelZeroCopy);
 
     BIND_REQ(EnableGPUEvaluation);
     BIND_REQ(GetSupportedEvaluatorTypes);
@@ -203,6 +208,9 @@ bool cb_load_library(const char *path, char *err_buf, size_t err_buf_len) {
     BIND_REQ(CalcModelPredictionTextStaged);
     BIND_REQ(CalcModelPredictionWithHashedCatFeatures);
 
+    BIND_OPT(CalcModelPredictionFlatTransposed);
+    BIND_OPT(CalcModelPredictionFlatTransposedStaged);
+    BIND_OPT(PredictSpecificClassWithHashedCatFeatures);
     BIND_OPT(CalcModelPredictionTextAndEmbeddings);
     BIND_OPT(CalcModelPredictionTextAndEmbeddingsStaged);
     BIND_OPT(CalcModelPredictionWithHashedCatFeaturesAndTextFeatures);
@@ -213,6 +221,10 @@ bool cb_load_library(const char *path, char *err_buf, size_t err_buf_len) {
 
     api = tmp;
     return true;
+}
+
+bool cb_supports_zero_copy(void) {
+    return api.LoadFullModelZeroCopy != NULL;
 }
 
 static size_t cb_query_prediction_dims(ModelCalcerHandle *handle) {
@@ -249,6 +261,34 @@ ModelCalcerHandle *cb_model_load_buffer(
         return NULL;
     }
     if (!api.LoadFullModelFromBuffer(h, buf, buf_len)) {
+        cb_copy_last_error(err_buf, err_buf_len);
+        api.ModelCalcerDelete(h);
+        return NULL;
+    }
+    cb_fill_model_meta(h, out_meta);
+    return h;
+}
+
+ModelCalcerHandle *cb_model_load_zero_copy(
+    const void *buf,
+    size_t buf_len,
+    cb_model_meta *out_meta,
+    int *out_unsupported,
+    char *err_buf,
+    size_t err_buf_len
+) {
+    *out_unsupported = 0;
+    if (api.LoadFullModelZeroCopy == NULL) {
+        *out_unsupported = 1;
+        cb_write_err(err_buf, err_buf_len, "LoadFullModelZeroCopy is not supported by loaded libcatboostmodel (requires >= 1.2.9)");
+        return NULL;
+    }
+    ModelCalcerHandle *h = api.ModelCalcerCreate();
+    if (h == NULL) {
+        cb_write_err(err_buf, err_buf_len, "ModelCalcerCreate returned NULL");
+        return NULL;
+    }
+    if (!api.LoadFullModelZeroCopy(h, buf, buf_len)) {
         cb_copy_last_error(err_buf, err_buf_len);
         api.ModelCalcerDelete(h);
         return NULL;
@@ -680,6 +720,296 @@ bool cb_predict_flat_staged(
         free((void *)float_rows);
     }
     return ok;
+}
+
+cb_status cb_predict_flat_transposed(
+    ModelCalcerHandle *handle,
+    size_t doc_count,
+    int use_staged,
+    size_t tree_start,
+    size_t tree_end,
+    const float *flat_col_floats,
+    size_t float_count,
+    double *result,
+    size_t result_size,
+    char *err_buf,
+    size_t err_buf_len
+) {
+    if ((!use_staged && api.CalcModelPredictionFlatTransposed == NULL) ||
+        (use_staged && api.CalcModelPredictionFlatTransposedStaged == NULL)) {
+        cb_write_err(err_buf, err_buf_len, "transposed prediction symbols are not supported by loaded libcatboostmodel");
+        return CB_ERR_UNSUPPORTED;
+    }
+    if (doc_count == 0) {
+        return CB_OK;
+    }
+
+    const float *stack_cols[CB_STACK_DOCS];
+    const float **feature_cols = stack_cols;
+
+    if (float_count > CB_STACK_DOCS) {
+        size_t bytes = 0;
+        if (!cb_mul_size(float_count, sizeof(const float *), &bytes)) {
+            cb_write_err(err_buf, err_buf_len, "feature count overflow allocating transposed column pointers");
+            return CB_ERR;
+        }
+        feature_cols = (const float **)malloc(bytes);
+        if (feature_cols == NULL) {
+            cb_write_err(err_buf, err_buf_len, "out of memory allocating transposed column pointers");
+            return CB_ERR;
+        }
+    }
+
+    if (float_count > 0 && flat_col_floats != NULL) {
+        for (size_t f = 0; f < float_count; f++) {
+            feature_cols[f] = flat_col_floats + f * doc_count;
+        }
+    }
+
+    bool ok = false;
+    if (use_staged) {
+        ok = api.CalcModelPredictionFlatTransposedStaged(
+            handle,
+            doc_count,
+            tree_start,
+            tree_end,
+            (float_count > 0) ? feature_cols : NULL,
+            float_count,
+            result,
+            result_size
+        );
+    } else {
+        ok = api.CalcModelPredictionFlatTransposed(
+            handle,
+            doc_count,
+            (float_count > 0) ? feature_cols : NULL,
+            float_count,
+            result,
+            result_size
+        );
+    }
+    if (!ok) {
+        cb_copy_last_error(err_buf, err_buf_len);
+    }
+    if (feature_cols != stack_cols) {
+        free((void *)feature_cols);
+    }
+    return ok ? CB_OK : CB_ERR;
+}
+
+cb_status cb_predict_specific_class_hashed(
+    ModelCalcerHandle *handle,
+    size_t doc_count,
+    const float *flat_floats,
+    size_t float_count,
+    const int32_t *flat_cat_hashes,
+    size_t cat_count,
+    int class_id,
+    double *result,
+    size_t result_size,
+    char *err_buf,
+    size_t err_buf_len
+) {
+    if (api.PredictSpecificClassWithHashedCatFeatures == NULL) {
+        cb_write_err(err_buf, err_buf_len, "PredictSpecificClassWithHashedCatFeatures is not supported by loaded libcatboostmodel");
+        return CB_ERR_UNSUPPORTED;
+    }
+    if (doc_count == 0) {
+        return CB_OK;
+    }
+
+    const float *stack_float_rows[CB_STACK_DOCS];
+    const int *stack_cat_rows[CB_STACK_DOCS];
+
+    void *heap_mem = NULL;
+    const float **float_rows = stack_float_rows;
+    const int **cat_rows = NULL;
+
+    if (doc_count > CB_STACK_DOCS) {
+        size_t float_bytes = 0;
+        size_t bytes = 0;
+        if (!cb_mul_size(doc_count, sizeof(const float *), &float_bytes)) {
+            cb_write_err(err_buf, err_buf_len, "batch size overflow allocating float row pointers");
+            return CB_ERR;
+        }
+        bytes = float_bytes;
+        if (cat_count > 0) {
+            size_t cat_bytes = 0;
+            if (!cb_mul_size(doc_count, sizeof(const int *), &cat_bytes) ||
+                !cb_add_size(bytes, cat_bytes, &bytes)) {
+                cb_write_err(err_buf, err_buf_len, "batch size overflow allocating categorical row pointers");
+                return CB_ERR;
+            }
+        }
+        heap_mem = malloc(bytes);
+        if (heap_mem == NULL) {
+            cb_write_err(err_buf, err_buf_len, "out of memory allocating batch row pointers");
+            return CB_ERR;
+        }
+        float_rows = (const float **)heap_mem;
+        if (cat_count > 0) {
+            cat_rows = (const int **)((char *)heap_mem + float_bytes);
+        }
+    } else if (cat_count > 0) {
+        cat_rows = stack_cat_rows;
+    }
+
+    if (float_count > 0 && flat_floats != NULL) {
+        for (size_t d = 0; d < doc_count; d++) {
+            float_rows[d] = flat_floats + d * float_count;
+        }
+    } else {
+        for (size_t d = 0; d < doc_count; d++) {
+            float_rows[d] = NULL;
+        }
+    }
+
+    if (cat_count > 0) {
+        const int *cats_base = (const int *)flat_cat_hashes;
+        for (size_t d = 0; d < doc_count; d++) {
+            cat_rows[d] = cats_base + d * cat_count;
+        }
+    }
+
+    bool ok = api.PredictSpecificClassWithHashedCatFeatures(
+        handle,
+        doc_count,
+        float_rows,
+        float_count,
+        cat_rows,
+        cat_count,
+        class_id,
+        result,
+        result_size
+    );
+    if (!ok) {
+        cb_copy_last_error(err_buf, err_buf_len);
+    }
+    if (heap_mem != NULL) {
+        free(heap_mem);
+    }
+    return ok ? CB_OK : CB_ERR;
+}
+
+cb_status cb_predict_specific_class_packed_cats(
+    ModelCalcerHandle *handle,
+    size_t doc_count,
+    const float *flat_floats,
+    size_t float_count,
+    const char *cat_packed,
+    const size_t *cat_lengths,
+    size_t cat_count,
+    int class_id,
+    double *result,
+    size_t result_size,
+    char *err_buf,
+    size_t err_buf_len
+) {
+    if (api.PredictSpecificClassWithHashedCatFeatures == NULL) {
+        cb_write_err(err_buf, err_buf_len, "PredictSpecificClassWithHashedCatFeatures is not supported by loaded libcatboostmodel");
+        return CB_ERR_UNSUPPORTED;
+    }
+    if (doc_count == 0) {
+        return CB_OK;
+    }
+
+    size_t float_ptr_bytes = 0;
+    size_t cat_ptr_bytes = 0;
+    size_t total_cells = 0;
+    size_t hash_bytes = 0;
+    size_t total_bytes = 0;
+
+    if (!cb_mul_size(doc_count, sizeof(const float *), &float_ptr_bytes) ||
+        !cb_mul_size(doc_count, sizeof(const int *), &cat_ptr_bytes) ||
+        !cb_mul_size(doc_count, cat_count, &total_cells) ||
+        !cb_mul_size(total_cells, sizeof(int), &hash_bytes) ||
+        !cb_add_size(float_ptr_bytes, cat_ptr_bytes, &total_bytes) ||
+        !cb_add_size(total_bytes, hash_bytes, &total_bytes)) {
+        cb_write_err(err_buf, err_buf_len, "batch size overflow in specific class packed table");
+        return CB_ERR;
+    }
+
+    _Alignas(max_align_t) char stack_scratch[4096];
+    char *scratch = stack_scratch;
+    if (total_bytes > sizeof(stack_scratch)) {
+        scratch = (char *)malloc(total_bytes);
+        if (scratch == NULL) {
+            cb_write_err(err_buf, err_buf_len, "out of memory allocating specific class packed table");
+            return CB_ERR;
+        }
+    }
+
+    const float **float_rows = (const float **)scratch;
+    const int **cat_rows = (const int **)(scratch + float_ptr_bytes);
+    int *hashes = (int *)(scratch + float_ptr_bytes + cat_ptr_bytes);
+
+    if (float_count > 0 && flat_floats != NULL) {
+        for (size_t d = 0; d < doc_count; d++) {
+            float_rows[d] = flat_floats + d * float_count;
+        }
+    } else {
+        for (size_t d = 0; d < doc_count; d++) {
+            float_rows[d] = NULL;
+        }
+    }
+
+    static const char empty_str = '\0';
+    const char *base = (cat_packed != NULL) ? cat_packed : &empty_str;
+    int empty_hash = api.GetStringCatFeatureHash(&empty_str, 0);
+
+    const char *prev_ptr[CB_COL_CACHE_SLOTS];
+    size_t prev_len[CB_COL_CACHE_SLOTS];
+    int prev_hash[CB_COL_CACHE_SLOTS];
+    unsigned char have_prev[CB_COL_CACHE_SLOTS];
+    memset(have_prev, 0, sizeof(have_prev));
+
+    size_t byte_pos = 0;
+    size_t cell = 0;
+    for (size_t d = 0; d < doc_count; d++) {
+        cat_rows[d] = hashes + d * cat_count;
+        for (size_t c = 0; c < cat_count; c++) {
+            size_t len = cat_lengths[cell];
+            int h;
+            if (len == 0) {
+                h = empty_hash;
+            } else {
+                const char *s = base + byte_pos;
+                byte_pos += len;
+                if (c < CB_COL_CACHE_SLOTS && have_prev[c] && prev_len[c] == len && memcmp(prev_ptr[c], s, len) == 0) {
+                    h = prev_hash[c];
+                } else {
+                    h = api.GetStringCatFeatureHash(s, len);
+                    if (c < CB_COL_CACHE_SLOTS) {
+                        prev_ptr[c] = s;
+                        prev_len[c] = len;
+                        prev_hash[c] = h;
+                        have_prev[c] = 1;
+                    }
+                }
+            }
+            hashes[cell] = h;
+            cell++;
+        }
+    }
+
+    bool ok = api.PredictSpecificClassWithHashedCatFeatures(
+        handle,
+        doc_count,
+        float_rows,
+        float_count,
+        cat_rows,
+        cat_count,
+        class_id,
+        result,
+        result_size
+    );
+    if (!ok) {
+        cb_copy_last_error(err_buf, err_buf_len);
+    }
+    if (scratch != stack_scratch) {
+        free(scratch);
+    }
+    return ok ? CB_OK : CB_ERR;
 }
 
 bool cb_predict_packed_cats(

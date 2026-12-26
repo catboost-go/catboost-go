@@ -120,6 +120,119 @@ func (m *Model) PredictEmbeddingsStaged(
 	return m.predictBatch(floats, cats, texts, embeddings, true, treeStart, treeEnd)
 }
 
+// PredictSpecificClass evaluates a single target classID in [0, m.DimensionsCount()-1]
+// on a batch of documents with float and string categorical features in a single CGO call,
+// allocating only the returned prediction slice of length nDocs.
+func (m *Model) PredictSpecificClass(floats [][]float32, cats [][]string, classID int) ([]float64, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	if m.handle == nil {
+		return nil, ErrModelClosed
+	}
+	if m.textCount > 0 || m.embeddingCount > 0 {
+		return nil, fmt.Errorf("%w: PredictSpecificClass does not support models with text (%d) or embedding (%d) features",
+			ErrInvalidBatch, m.textCount, m.embeddingCount)
+	}
+	if classID < 0 || classID >= m.dimensions {
+		return nil, fmt.Errorf("%w: classID %d out of range [0, %d)", ErrInvalidBatch, classID, m.dimensions)
+	}
+
+	nDocs, hasAnyInput := resolveBatchDocCount(floats, cats, nil, nil)
+	if !hasAnyInput || nDocs == 0 {
+		return []float64{}, nil
+	}
+
+	scratch := acquireBatchScratch()
+	defer releaseBatchScratch(scratch)
+
+	flatFloats, err := packFloatMatrix(floats, nDocs, m.floatCount, scratch)
+	if err != nil {
+		return nil, err
+	}
+
+	var floatPtr *C.float
+	if len(flatFloats) > 0 {
+		floatPtr = (*C.float)(unsafe.SliceData(flatFloats))
+	}
+
+	if m.catCount == 0 {
+		if err := validateEmptyStringMatrix("categorical", cats, nDocs); err != nil {
+			return nil, err
+		}
+		preds := make([]float64, nDocs)
+		errBuf := getErrBuf()
+		status := C.cb_predict_specific_class_hashed(
+			m.handle,
+			C.size_t(nDocs),
+			floatPtr,
+			C.size_t(m.floatCount),
+			nil,
+			0,
+			C.int(classID),
+			(*C.double)(unsafe.SliceData(preds)),
+			C.size_t(nDocs),
+			&errBuf[0],
+			C.size_t(cErrBufSize),
+		)
+		runtime.KeepAlive(flatFloats)
+		runtime.KeepAlive(preds)
+
+		if status != C.CB_OK {
+			msg := C.GoString(&errBuf[0])
+			putErrBuf(errBuf)
+			if status == C.CB_ERR_UNSUPPORTED {
+				return nil, wrapCErr(ErrSymbolNotAvailable, msg)
+			}
+			return nil, wrapCErr(ErrPredict, msg)
+		}
+		putErrBuf(errBuf)
+		return preds, nil
+	}
+
+	catPacked, catLengths, err := packLengthStringMatrix("categorical", cats, nDocs, m.catCount, &scratch.catArena, &scratch.catOffsets)
+	if err != nil {
+		return nil, err
+	}
+
+	preds := make([]float64, nDocs)
+	var catPackedPtr *C.char
+	if len(catPacked) > 0 {
+		catPackedPtr = (*C.char)(unsafe.Pointer(unsafe.SliceData(catPacked)))
+	}
+
+	errBuf := getErrBuf()
+	status := C.cb_predict_specific_class_packed_cats(
+		m.handle,
+		C.size_t(nDocs),
+		floatPtr,
+		C.size_t(m.floatCount),
+		catPackedPtr,
+		unsafe.SliceData(catLengths),
+		C.size_t(m.catCount),
+		C.int(classID),
+		(*C.double)(unsafe.SliceData(preds)),
+		C.size_t(nDocs),
+		&errBuf[0],
+		C.size_t(cErrBufSize),
+	)
+	runtime.KeepAlive(flatFloats)
+	runtime.KeepAlive(catPacked)
+	runtime.KeepAlive(catLengths)
+	runtime.KeepAlive(preds)
+
+	if status != C.CB_OK {
+		msg := C.GoString(&errBuf[0])
+		putErrBuf(errBuf)
+		if status == C.CB_ERR_UNSUPPORTED {
+			return nil, wrapCErr(ErrSymbolNotAvailable, msg)
+		}
+		return nil, wrapCErr(ErrPredict, msg)
+	}
+	putErrBuf(errBuf)
+	return preds, nil
+}
+
 // ReshapePredictions slices a flat prediction vector of length nDocs * PredictionDimensionsCount()
 // into per-document sub-slices without copying the underlying float64 values.
 func (m *Model) ReshapePredictions(preds []float64) ([][]float64, error) {
